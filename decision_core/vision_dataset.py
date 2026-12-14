@@ -15,6 +15,18 @@ Occlusion handling (training AND evaluation, see hold_last_visible):
   replaced by the last keypoint where it was seen; the visibility stays as measured, so the core knows
   the position is old. Without this the keypoint of a covered cube jumps to wherever the heatmap peaks.
 
+OBJECT SET (objs=[...], coord xyz): every listed object gets a history (T, N, tok) in item["cube_hist"]
+(item["tape_goal"] is a dummy), read from the token file's objects (d["objs"], default cube, tape). An object not
+seen yet has the workspace centre and visibility 0 -- no position from the future (e.g. the cube in a closed
+drawer). Ground-truth positions per frame come from the episode columns (OBJ_COLS).
+Anchor target labels (item["anc_sel"] (K,), the chunk steps t+1..t+K), task-free, from the recording itself:
+  the target of frame s = the object the gripper acts on at its NEXT close / open event e > s:
+      the object nearest the TCP at e (within r_sel), not counting objects ATTACHED to the gripper
+      (at an open event: objects that moved with the TCP since the last close -- the cube in the hand, the handle
+      being pulled, the cube inside the pulled drawer); none (= N) if nothing is near or after the last event.
+  pick-and-place: approach -> cube, carry -> tape, retreat -> none
+  drawer:         -> handle, pull -> none (handle and drawer content move with the hand), -> cube, carry -> tape
+
 Training-only augmentation:
   pair_swap : a frame with a paired render (same frame, other arm colour) uses that render's token
   uv_noise  : Gaussian noise on the keypoints, in pixels of a --img_w x --img_h image
@@ -99,6 +111,45 @@ def filter_track(uv, conf, closed, **kw):
     return np.stack([f(uv[i], conf[i], bool(closed[i])) for i in range(len(uv))]).astype(np.float32)
 
 
+OBJ_COLS = {"cube": "object_xyz", "tape": "place_xyz", "handle": "handle_xyz"}
+_FK = [None]
+
+
+def fr3_tcp(q):
+    """FR3 joint angles (F, 7) -> TCP positions (F, 3) of the shared FK (CPU, no weights)"""
+    if _FK[0] is None:
+        from fk_encoder.fk_encoder import FKEncoder
+        R_ = os.path.expanduser("~/cross_embody")
+        _FK[0] = FKEncoder("fr3", os.path.join(R_, "configs/robots.yaml"), project_root=R_, device="cpu")
+    with torch.no_grad():
+        return _FK[0].forward(torch.as_tensor(np.asarray(q, np.float32)))[:, :3].numpy()
+
+
+def anchor_targets(tcp, objp, closed, r_sel=0.07, move_min=0.01):
+    """tcp (F, 3), objp (F, N, 3) true object positions, closed (F,) bool -> target object per frame (F,) int,
+    N = none. See the module docstring."""
+    F_, N = objp.shape[:2]
+    sel = np.full(F_, N, np.int64)
+    prev, last_close = 0, None
+    for e in range(1, F_):
+        if closed[e] == closed[e - 1]:
+            continue
+        cand = np.ones(N, bool)
+        if closed[e]:
+            last_close = e
+        elif last_close is not None:                       # open event: skip what moved with the hand
+            dt = tcp[e - 1] - tcp[last_close]
+            for i in range(N):
+                do = objp[e - 1, i] - objp[last_close, i]
+                if np.linalg.norm(do) > move_min and np.linalg.norm(do - dt) < 0.5 * np.linalg.norm(dt) + 0.01:
+                    cand[i] = False
+        dist = np.where(cand, np.linalg.norm(objp[e] - tcp[e], axis=-1), np.inf)
+        j = int(np.argmin(dist))
+        sel[prev:e] = j if dist[j] < r_sel else N
+        prev = e
+    return sel
+
+
 def _ep_index(path):
     return int(os.path.basename(path).split("_")[1].split(".")[0])
 
@@ -107,9 +158,13 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
     def __init__(self, files, images_root, t_history=dcd.T_HISTORY, augment=False, name="obj_tokens",
                  n_freq=6, use_z=True, pair_swap=0.0, uv_noise_px=0.0, z_noise=0.0, img_wh=(768, 432),
                  vis_thr=0.5, z_std=None, hold_thr=0.5, tok_drop=0.0, min_t=None, oracle=False, vis_source="vis",
-                 jump_px=0.0, coord="uv", tok_dir="tokens2", pos_noise_mm=0.0, expert_frames=None):
+                 jump_px=0.0, coord="uv", tok_dir="tokens2", pos_noise_mm=0.0, expert_frames=None, objs=None,
+                 n_extra=0, r_sel=0.07):
         super().__init__(files, t_history, augment=augment)
         self.coord = coord
+        self.objs, self.n_extra, self.r_sel = (list(objs) if objs else None), int(n_extra), r_sel
+        if self.objs and coord != "xyz":
+            raise ValueError("objs: needs coord xyz")
         if min_t:                                   # DAgger episodes: frames before the branch point are history only
             first = [int(min_t.get(os.path.basename(f), 0)) for f in files]
             ok = None
@@ -135,7 +190,10 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
         self.obj, self.ckpt = [], None
         if coord == "xyz":             # two fixed cameras, triangulated (vision/render_encode_2cam.py)
             self.uv_noise = np.full(3, pos_noise_mm / 1000.0, np.float32)
-            self._load_xyz(files, Path(images_root).parent / tok_dir, oracle)
+            if self.objs:
+                self._load_objs(files, Path(images_root).parent / tok_dir, oracle)
+            else:
+                self._load_xyz(files, Path(images_root).parent / tok_dir, oracle)
             return
         for f, df in zip(files, self.episode_dfs):
             p = Path(images_root) / f"ep_{_ep_index(f):06d}" / f"{name}.npz"
@@ -262,6 +320,96 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
         self.z_dim = 0
         self.z_std = np.zeros(0, np.float32)
 
+    def _load_objs(self, files, tok_root, oracle):
+        """object set: per episode positions (F, N, 3) held while not observable (never from the future),
+        visibility (F, N), extra features (F, N, E), ground truth (F, N, 3) and anchor targets (F,)"""
+        from decision_core.vision_core import XYZ_C
+        N, E = len(self.objs), self.n_extra
+        n_sel = np.zeros(N + 1, int)
+        for f, df in zip(files, self.episode_dfs):
+            p = Path(tok_root) / f"ep_{_ep_index(f):06d}.npz"
+            if not p.exists():
+                raise FileNotFoundError(f"{p} missing -- run vision/render_encode_2cam.py")
+            d = np.load(p)
+            F_ = len(df)
+            if len(d["xyz"]) != F_:
+                raise ValueError(f"{p}: {len(d['xyz'])} frames but {F_} rows in {f}")
+            ck = str(d["encoder"])
+            if self.ckpt is None:
+                self.ckpt = ck
+            elif ck != self.ckpt:
+                raise ValueError(f"{p} was encoded with {ck}, others with {self.ckpt}")
+            names = [str(x) for x in d["objs"]] if "objs" in d else ["cube", "tape"]
+            miss = [o for o in self.objs if o not in names or OBJ_COLS.get(o) not in df.columns]
+            if miss:
+                raise KeyError(f"{p}: objects {miss} not in the tokens {names} / episode columns")
+            ix = [names.index(o) for o in self.objs]
+            true = np.stack([np.stack(df[OBJ_COLS[o]].values) for o in self.objs], 1).astype(np.float32)  # (F,N,3)
+            xyz = d["xyz"][:, ix].astype(np.float32); nv = d["nviews"][:, ix].astype(np.float32)
+            if oracle:
+                xyz, nv = true.copy(), np.full((F_, N), 2.0, np.float32)
+            pos = np.zeros((F_, N, 3), np.float32); vis = np.zeros((F_, N), np.float32)
+            for i in range(N):
+                ok = (nv[:, i] > 0) & np.isfinite(xyz[:, i]).all(-1)
+                held, fresh = hold_last_valid_xyz(np.nan_to_num(xyz[:, i]), ok)
+                first = int(np.flatnonzero(ok)[0]) if ok.any() else F_
+                held[:first] = XYZ_C                         # not seen yet: no position (no look into the future)
+                pos[:, i] = held
+                vis[:, i] = np.where(fresh, nv[:, i] / 2.0, 0.0)
+            ext = np.zeros((F_, N, E), np.float32)
+            if E >= 3 and "yaw" in d and "cube" in self.objs:   # cube yaw (4-fold symmetric): cos 4psi, sin 4psi, ok
+                c = self.objs.index("cube")
+                yaw = d["yaw"].astype(np.float32)
+                yok = np.isfinite(yaw) & (d["yaw_ok"] > 0 if "yaw_ok" in d else True)
+                yh, yf = hold_last_valid_xyz(np.nan_to_num(yaw)[:, None].repeat(3, 1), yok)
+                ext[:, c, 0], ext[:, c, 1], ext[:, c, 2] = np.cos(4 * yh[:, 0]), np.sin(4 * yh[:, 0]), yf
+            pf = np.asarray(d["pair_frames"], int) if "pair_frames" in d else np.zeros(0, int)
+            pp, vp = pos[pf].copy(), vis[pf].copy()
+            if len(pf) and "xyz_pair" in d and len(d["xyz_pair"]) and not oracle:
+                xp, nvp = d["xyz_pair"][:, ix].astype(np.float32), d["nviews_pair"][:, ix].astype(np.float32)
+                okp = (nvp > 0) & np.isfinite(xp).all(-1)
+                pp[okp] = xp[okp]; vp[okp] = nvp[okp] / 2.0
+            st = np.stack(df["observation.state"].values)[:, :7]
+            closed = (df["gripper_closed"].values > 0.5) if "gripper_closed" in df.columns else np.zeros(F_, bool)
+            sel = anchor_targets(fr3_tcp(st), true, closed, self.r_sel)
+            n_sel += np.bincount(sel, minlength=N + 1)
+            self.obj.append(dict(pos=pos, vis=vis, ext=ext, true=true, sel=sel,
+                                 pairs={int(i): k for k, i in enumerate(pf)}, posp=pp, visp=vp))
+        if oracle:
+            self.ckpt = "oracle"
+        self.z_dim = 0
+        self.z_std = np.zeros(0, np.float32)
+        tot = max(1, n_sel.sum())
+        print(f"[objects] {self.objs}  anchor targets: " +
+              "  ".join(f"{n} {100 * c / tot:.0f}%" for n, c in zip(self.objs + ["none"], n_sel)))
+
+    def _item_objs(self, item, e, t):
+        o = self.obj[e]
+        frames = np.clip(np.arange(t - self.t_history + 1, t + 1), 0, None)
+        pos, vis, ext = o["pos"][frames].copy(), o["vis"][frames].copy(), o["ext"][frames].copy()
+        if self.augment:
+            if self.pair_swap > 0:
+                for j, fr in enumerate(frames):
+                    if fr in o["pairs"] and np.random.rand() < self.pair_swap:
+                        k = o["pairs"][fr]
+                        pos[j], vis[j] = o["posp"][k], o["visp"][k]
+            if self.tok_drop > 0:                      # pretend an object is not seen in some history frames
+                drop = np.random.rand(len(frames), pos.shape[1]) < self.tok_drop
+                drop[0] = False
+                for j in range(1, len(frames)):
+                    pos[j][drop[j]] = pos[j - 1][drop[j]]; vis[j][drop[j]] = 0.0
+            pos += np.random.randn(*pos.shape).astype(np.float32) * self.uv_noise
+        tok = xyz_tokens(torch.as_tensor(pos), torch.as_tensor(vis), self.n_freq)        # (T, N, kp)
+        item["cube_hist"] = torch.cat([tok, torch.as_tensor(ext)], -1) if self.n_extra else tok
+        item["tape_goal"] = torch.zeros(1)
+        F_ = len(o["sel"])
+        K = max(1, dcd.CHUNK)
+        item["anc_sel"] = torch.as_tensor(o["sel"][np.minimum(np.arange(t + 1, t + K + 1), F_ - 1)])
+        item["obj_true"] = torch.as_tensor(o["true"][t])
+        z3 = torch.zeros(len(frames), 3)
+        item["cam_pos"], item["cam_xmat"], item["cam_K"] = z3, torch.zeros(len(frames), 9), torch.zeros(len(frames), 3, 3)
+        return item
+
     def token(self, uv, vis, z):
         if self.coord == "xyz":
             return xyz_tokens(uv, vis, self.n_freq)
@@ -277,6 +425,14 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
                 raise ValueError(f"labels have chunk {lab[0].shape[1]} < training chunk {K}")
             item["q_chunk"] = torch.as_tensor(lab[0][t, :K, :7].copy())
             item["grip_chunk"] = torch.as_tensor(lab[1][t, :K].copy())
+        if self.objs:
+            df = self.episode_dfs[e]
+            item["obj_now"] = torch.as_tensor(np.array(df["object_xyz"].iloc[t], np.float32)
+                                              if "object_xyz" in df.columns else np.zeros(3, np.float32))
+            item["place_now"] = torch.as_tensor(np.array(df["place_xyz"].iloc[t], np.float32)
+                                                if "place_xyz" in df.columns else np.zeros(3, np.float32))
+            item["closed_now"] = torch.tensor(float(df["gripper_closed"].iloc[t]) if "gripper_closed" in df.columns else 0.0)
+            return self._item_objs(item, e, t)
         o = self.obj[e]
         frames = np.clip(np.arange(t - self.t_history + 1, t + 1), 0, None)
         uv, vis, z = o["uv"][frames, 0].copy(), o["vis"][frames, 0].copy(), o["z"][frames, 0].copy()

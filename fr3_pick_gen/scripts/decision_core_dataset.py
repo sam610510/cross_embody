@@ -132,7 +132,8 @@ class DecisionCoreDataset(Dataset):
         lat_col, st_col, ac_col = "latent", "observation.state", "action"
         valid = self.ns_valid[df_idx]
         if self.augment and valid is not None and np.random.rand() < NS_PROB:
-            ok = valid[:, max(0, start):t + 2].all(1)
+            # every frame the sample reads: history, t+1 and (chunk targets) t+1 .. t+CHUNK
+            ok = valid[:, max(0, start):t + 2 + max(0, CHUNK - 1)].all(1)
             if ok.any():
                 k = np.random.choice(np.flatnonzero(ok))
                 lat_col, st_col, ac_col = f"latent_ns{k}", f"state_ns{k}", f"action_ns{k}"

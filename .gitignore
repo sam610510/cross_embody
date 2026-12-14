@@ -63,3 +63,13 @@ decision_core/sweep_results/
 *.parquet
 MJMODEL.TXT
 MUJOCO_LOG.TXT
+data/
+vision/data/
+logs/
+checkpoints/
+vision/runs/
+*.pt
+*.mp4
+*.bak
+*.bak2
+*_bak.py

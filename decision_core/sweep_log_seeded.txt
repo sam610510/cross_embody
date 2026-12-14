@@ -1,0 +1,47 @@
+
+=== n_layers=6 n_heads=4 ===
+training -> /home/ren/cross_embody/decision_core/sweep_results/train_l6_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 train.py --n_layers 6 --n_heads 4
+evaluating -> /home/ren/cross_embody/decision_core/sweep_results/eval_l6_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 rollout_eval.py --ckpt /home/ren/cross_embody/checkpoints/decision_core_l6_h4.pt --results_json /home/ren/cross_embody/decision_core/sweep_results/results_l6_h4.json
+  done in 765s: success=0%  mean_DTG=10.4mm
+
+=== n_layers=8 n_heads=4 ===
+training -> /home/ren/cross_embody/decision_core/sweep_results/train_l8_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 train.py --n_layers 8 --n_heads 4
+evaluating -> /home/ren/cross_embody/decision_core/sweep_results/eval_l8_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 rollout_eval.py --ckpt /home/ren/cross_embody/checkpoints/decision_core_l8_h4.pt --results_json /home/ren/cross_embody/decision_core/sweep_results/results_l8_h4.json
+  done in 894s: success=0%  mean_DTG=10.6mm
+
+=== n_layers=10 n_heads=4 ===
+training -> /home/ren/cross_embody/decision_core/sweep_results/train_l10_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 train.py --n_layers 10 --n_heads 4
+evaluating -> /home/ren/cross_embody/decision_core/sweep_results/eval_l10_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 rollout_eval.py --ckpt /home/ren/cross_embody/checkpoints/decision_core_l10_h4.pt --results_json /home/ren/cross_embody/decision_core/sweep_results/results_l10_h4.json
+  done in 967s: success=20%  mean_DTG=14.5mm
+
+=== n_layers=12 n_heads=4 ===
+training -> /home/ren/cross_embody/decision_core/sweep_results/train_l12_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 train.py --n_layers 12 --n_heads 4
+evaluating -> /home/ren/cross_embody/decision_core/sweep_results/eval_l12_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 rollout_eval.py --ckpt /home/ren/cross_embody/checkpoints/decision_core_l12_h4.pt --results_json /home/ren/cross_embody/decision_core/sweep_results/results_l12_h4.json
+  done in 1091s: success=100%  mean_DTG=9.0mm
+
+=== n_layers=14 n_heads=4 ===
+training -> /home/ren/cross_embody/decision_core/sweep_results/train_l14_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 train.py --n_layers 14 --n_heads 4
+evaluating -> /home/ren/cross_embody/decision_core/sweep_results/eval_l14_h4.log
+$ /home/ren/miniforge3/envs/cross_embody/bin/python3 rollout_eval.py --ckpt /home/ren/cross_embody/checkpoints/decision_core_l14_h4.pt --results_json /home/ren/cross_embody/decision_core/sweep_results/results_l14_h4.json
+  done in 1177s: success=100%  mean_DTG=5.6mm
+
+
+=== SWEEP SUMMARY ===
+layers heads  success%  mean_DTG  median_DTG  movement
+     6     4        0%     10.4mm       10.4mm     4.70rad
+     8     4        0%     10.6mm       10.5mm     4.51rad
+    10     4       20%     14.5mm       16.2mm     4.72rad
+    12     4      100%      9.0mm        9.0mm     4.67rad
+    14     4      100%      5.6mm        4.9mm     4.69rad
+
+full results: /home/ren/cross_embody/decision_core/sweep_results/sweep_results.json
+summary table: /home/ren/cross_embody/decision_core/sweep_results/sweep_summary.txt

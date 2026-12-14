@@ -1,0 +1,201 @@
+kept checkpoints (6): decision_core_vision_xyz_K10_bi_l10_h8_s42_x3a.pt, decision_core_vision_xyz_K10_bi_l10_h8_s42_x3s4.pt, latent_readout_fr3.pt, stage1_franka.pt, stage1_franka_dec2.pt, vision_encoder_v3.pt
+kept datasets: expert_pp_se, expert_pp_se_dag1, expert_pp_se_dag2, expert_pp_se_dag3, expert_pp_se_dag4, expert_pp_v2s
+
+-> archive/cache/  (1)
+     posture_pairs_ur5e_menagerie_u60000_t40000_p60000.pt
+
+-> archive/checkpoints/explore/  (67)
+     decision_core.pt
+     decision_core_vision_e2e_K10_bi_l10_h4_fusion_s42_vis_e2e.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_b0.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_bf.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_br.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brD.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brL1.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brO0.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brO1.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brO2.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brO3.pt
+     decision_core_vision_kp_K10_bi_l10_h8_s42_brO4.pt
+     ... +55 more
+
+-> archive/checkpoints/protocol_2026-10/  (71)
+     decision_core_chunk_K10_bi_l10_h4_s1_proto_L10_lr0.0002.pt
+     decision_core_chunk_K10_bi_l10_h4_s1_proto_L10n_lr0.0004.pt
+     decision_core_chunk_K10_bi_l10_h4_s2_proto_L10_lr0.0002.pt
+     decision_core_chunk_K10_bi_l10_h4_s2_proto_L10n_lr0.0004.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_pp2s.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_proto_L10_lr0.0002.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_proto_L10_lr0.0004.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_proto_L10n_lr0.0002.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_proto_L10n_lr0.0004.pt
+     decision_core_chunk_K10_bi_l10_h4_s42_v3coord.pt
+     decision_core_h4.pt
+     decision_core_h8.pt
+     ... +59 more
+
+-> archive/checkpoints/ur5e_align_2026-10/  (19)
+     stage2_align_ur5e_base.pt
+     stage2_align_ur5e_full.pt
+     stage2_align_ur5e_full_v2.pt
+     stage2_align_ur5e_menagerie_m1.pt
+     stage2_align_ur5e_menagerie_m2.pt
+     stage2_align_ur5e_v10.pt
+     stage2_align_ur5e_v11.pt
+     stage2_align_ur5e_v12.pt
+     stage2_align_ur5e_v13.pt
+     stage2_align_ur5e_v14.pt
+     stage2_align_ur5e_v15.pt
+     stage2_align_ur5e_v4_big.pt
+     ... +7 more
+
+-> archive/code_bak/decision_core/  (2)
+     anchor_blend.py.bak_v1
+     eval_pp_vision.py.bak_fr3
+
+-> archive/code_bak/fr3_pick_gen/scripts/  (2)
+     build_scene.py.bak_pad
+     build_scene_condim3.py.bak
+
+-> archive/datasets/  (47)
+     expert_pp_v1
+     expert_pp_v2
+     expert_pp_v3
+     expert_pp_v3_dag1
+     expert_pp_v3_dag1_test
+     expert_pp_v3_dag2
+     expert_pp_v3_dag3
+     expert_pp_v3_ddag1
+     expert_pp_v3_ddag2
+     expert_pp_v3_ddag3
+     expert_pp_v3_edag1
+     expert_pp_v3_edag2
+     ... +35 more
+
+-> archive/logs/b_series/  (36)
+     eval_brL1.log
+     eval_brO6.log
+     eval_brO6n.log
+     eval_brO6n_diag.log
+     eval_brS0.log
+     eval_brS3.log
+     eval_brS4.log
+     eval_brS4L.log
+     eval_brS4_occ.log
+     eval_brS6.log
+     eval_br_ce2.log
+     eval_br_ens.log
+     ... +24 more
+
+-> archive/logs/dagger_loops/  (3)
+     dagger_loop.log
+     dagger_loop_O.log
+     dagger_loop_res.log
+
+-> archive/logs/misc/  (14)
+     dag3.log
+     eval_o2h_enc_fixed.log
+     eval_v2c2.log
+     eval_v2c2L.log
+     overlay.log
+     render_expert_pp_v3.log
+     render_expert_pp_v3_dag1.log
+     render_expert_pp_v3_dag2.log
+     train_b0.log
+     train_bf.log
+     train_br.log
+     train_bt.log
+     ... +2 more
+
+-> archive/logs/x3d/  (11)
+     dagger_loop_x3d.log
+     eval_x3d5.log
+     eval_x3d7.log
+     train_x3d0.log
+     train_x3d1.log
+     train_x3d2.log
+     train_x3d3.log
+     train_x3d4.log
+     train_x3d5.log
+     train_x3d6.log
+     train_x3d7.log
+
+-> archive/logs/x3v/  (10)
+     dagger_loop_x3v.log
+     eval_x3v0.log
+     eval_x3v1.log
+     eval_x3v2.log
+     eval_x3v3.log
+     trace_x3v3.txt
+     train_x3v0.log
+     train_x3v1.log
+     train_x3v2.log
+     train_x3v3.log
+
+-> archive/logs/x3w/  (9)
+     dagger_loop_x3w.log
+     eval_x3w1.log
+     eval_x3w2.log
+     eval_x3w4.log
+     trace_x3w3_release.txt
+     train_x3w1.log
+     train_x3w2.log
+     train_x3w3.log
+     train_x3w4.log
+
+-> archive/logs/x3x/  (9)
+     dagger_loop_x3x.log
+     eval_x3x1.log
+     eval_x3x2.log
+     eval_x3x3.log
+     trace_x3x4_place.txt
+     train_x3x1.log
+     train_x3x2.log
+     train_x3x3.log
+     train_x3x4.log
+
+-> archive/root_misc/  (6)
+     MJMODEL.TXT
+     MUJOCO_LOG.TXT
+     diag_render.jpg
+     kp_failures.png
+     rr_check.png
+     ur5e_frame.png
+
+-> archive/vision_data/  (3)
+     vis_fr3_train
+     vis_fr3_val
+     vis_smoke
+
+-> archive/vision_runs/  (2)
+     vis_v1
+     vis2_fusion
+
+-> logs/x3a/  (3)
+     eval_x3a.log
+     eval_x3a_off.log
+     train_x3a.log
+
+-> logs/x3s/  (24)
+     dagger_loop_x3s.log
+     eval_x3s0.log
+     eval_x3s1.log
+     eval_x3s2.log
+     eval_x3s2_hold_place.log
+     eval_x3s3.log
+     eval_x3s3_hold_cube.log
+     eval_x3s3_hold_place.log
+     eval_x3s3_ur5e.log
+     eval_x3s3_ur5e_hold_cube.log
+     eval_x3s3_ur5e_hold_place.log
+     eval_x3s3_ur5e_try.log
+     ... +12 more
+
+-> logs/x3w/  (2)
+     eval_x3w3.log
+     eval_x3w3_condim4.log
+
+-> logs/x3x/  (1)
+     eval_x3x4.log
+
+342 moves planned.  Dry run: nothing changed. Run with --apply to do it.

@@ -18,7 +18,18 @@ Needs, for --dataset:
   data_latent[_ns]/chunk-000/episode_*.parquet       (precompute_latents_pp.py)
   images/ep_*/obj_tokens.npz                          (vision/render_episodes.py + encode_episode_tokens.py)
 
+TASK-SPACE core (--space tcp): the arm stream is the TCP history [position, rot6d] instead of the FR3 latent and
+the output is the TCP chunk (position + rot6d) instead of latents -- no posture anywhere in the decision.
+    loss = mean_k [ (|p_hat_k - p_k| / 1 cm)^2 + (angle_k / rot_deg_per_cm)^2 ]  +  grip  (+ anchor)
+Same data, same recipe; the null-space variants (--ns_prob) then only vary the elbow, which the core cannot see.
+OBJECT SET (--objs cube,tape | handle,cube,tape): one history stream per object, and with --anchor the
+OBJECT-RELATIVE anchor head: offsets to every object + which object (task-free labels from the next gripper event,
+vision_dataset.anchor_targets). Loss = selection cross-entropy (all samples) + offset Huber on the selected object
+(samples within --anc_mm of it). No task rule in training or deployment.
+--posture_head (reserved, off): elbow / wrist key vectors + log-variance per chunk step, Gaussian NLL.
+
 Run:
+  python decision_core/train_pp_vision.py <the _x3s4 flags> --space tcp --select tcp --tag _x3s4_tcp
   python decision_core/train_pp_vision.py --dataset expert_pp_v3                       # core from scratch
   python decision_core/train_pp_vision.py --dataset expert_pp_v3 --feat kp --tag _kp   # keypoints only
   python decision_core/train_pp_vision.py --dataset expert_pp_v3 --init_chunk checkpoints/decision_core_chunk_K10_bi_l10_h4_s42_pp2s.pt --tag _initpp2s
@@ -117,7 +128,25 @@ ap.add_argument("--anc_loss", type=float, default=1.0, help="weight of the ancho
 ap.add_argument("--anc_mm", type=float, default=80.0,
                 help="anchor loss only on samples within this xy of the anchor (TCP-cube with the gripper open, "
                      "cube-place with it closed)")
+ap.add_argument("--objs", default="",
+                help="coord xyz: object-set core, comma separated, e.g. cube,tape or handle,cube,tape ('' = original core)")
+ap.add_argument("--cube_yaw", action="store_true",
+                help="object set: cube token gets (cos 4psi, sin 4psi, ok) from the tokens' 'yaw' (if present)")
+ap.add_argument("--anc_rsel", type=float, default=0.07,
+                help="object set: an object is the anchor target if it is within this distance of the TCP at the next "
+                     "gripper close / open event [m]")
+ap.add_argument("--sel_loss", type=float, default=0.5, help="object set: weight of the anchor-selection cross-entropy")
 ap.add_argument("--init_vision", default="", help="start from a trained vision core (fine-tuning, e.g. the v2 checkpoint)")
+ap.add_argument("--space", choices=["latent", "tcp"], default="latent",
+                help="tcp: TASK-SPACE core -- TCP history in, TCP chunk out (no arm latent, no posture)")
+ap.add_argument("--arm_noise_mm", type=float, default=5.0,
+                help="space tcp: std of the noise on the TCP-history positions (the task-space --hist_noise) [mm]")
+ap.add_argument("--arm_noise_deg", type=float, default=2.0,
+                help="space tcp: std of the noise on the TCP-history orientations (rot6d entries, ~deg) ")
+ap.add_argument("--posture_head", action="store_true",
+                help="space tcp: also predict elbow / wrist key vectors + their variance (Gaussian NLL); reserved for "
+                     "tasks that need a posture, off for pick-and-place")
+ap.add_argument("--post_loss", type=float, default=0.1, help="weight of the posture-head NLL")
 ap.add_argument("--tag", default="")
 ap.add_argument("--batch", type=int, default=128)
 ap.add_argument("--lr", type=float, default=4e-4)
@@ -138,11 +167,21 @@ WARMUP = max(200, int(2000 * 32 / args.batch))
 FEAT = "oracle" if args.oracle_kp else args.feat.replace("+", "")
 if args.coord == "xyz":
     FEAT = "xyz" + ("oracle" if args.oracle_kp else "")
+if args.space == "tcp":
+    if args.coord != "xyz":
+        raise SystemExit("--space tcp needs --coord xyz")
+    FEAT += "_tcp"
 CKPT = os.path.join(R, "checkpoints", f"decision_core_vision_{FEAT}_K{args.chunk}_{args.history_attn}_l{args.n_layers}"
                                       f"_h{args.n_heads}_s{args.seed}{args.tag}.pt")
 torch.manual_seed(args.seed); np.random.seed(args.seed)
 KEYS = ["z_hist", "finger_hist", "q_chunk", "grip_chunk", "cube_hist", "tape_goal", "q_hist", "cam_pos", "cam_xmat", "cam_K",
         "obj_now", "place_now", "closed_now"]
+OBJS = [o for o in args.objs.split(",") if o]
+N_EXTRA = 3 if (OBJS and args.cube_yaw) else 0
+if OBJS:
+    if args.coord != "xyz":
+        raise SystemExit("--objs needs --coord xyz")
+    KEYS += ["anc_sel", "obj_true"]
 
 
 def collate(batch):
@@ -164,6 +203,8 @@ def main():
     if args.coord == "xyz":
         use_z = False
     xkw = dict(coord=args.coord, tok_dir=args.tok_dir)
+    if OBJS:
+        xkw.update(objs=OBJS, n_extra=N_EXTRA, r_sel=args.anc_rsel)
     tr, va = build_vision_datasets(args.dataset, TH, **xkw, pos_noise_mm=args.pos_noise_mm, oracle=args.oracle_kp, vis_source=args.vis_source, jump_px=args.jump_px, name=args.tokens, n_freq=args.n_freq, use_z=use_z,
                                    pair_swap=args.pair_swap, uv_noise_px=args.uv_noise_px, z_noise=args.z_noise,
                                    hold_thr=args.hold_thr, tok_drop=args.tok_drop)
@@ -189,11 +230,28 @@ def main():
                                dec_layers=args.dec_layers, causal=args.history_attn == "causal",
                                residual=args.residual, use_tcp=args.use_tcp, d_model=args.d_model,
                                head=args.head, flow_steps=args.flow_steps, coord=args.coord,
-                               anchor=args.anchor).to(DEV)
+                               anchor=args.anchor, space=args.space, posture_head=args.posture_head,
+                               objs=OBJS or None, n_extra=N_EXTRA).to(DEV)
     readout = True
+    TS = args.space == "tcp"
+    MM = 1000.0 / 347.0          # task space: metres -> the '≈ x347 mm' latent units of the epoch line
     print(f"[loss] head {args.head}  tcp_loss {args.tcp_loss}  near_w {args.near_w} (< {args.near_mm:.0f} mm)  "
           f"TCP mm via the embedding Jacobian")
-    if args.head == "flow" and not args.init_vision:          # latent statistics for the flow normalization
+    if args.head == "flow" and TS and not args.init_vision:   # statistics of the TCP offsets for the flow normalization
+        os_ = []
+        with torch.no_grad():
+            for i, b in enumerate(tl):
+                qh, qc = b["q_hist"].to(DEV), b["q_chunk"].to(DEV)
+                now = fk.forward(qh[:, -1])[:, :9]
+                fc = fk.forward(qc.reshape(-1, 7))[:, :9].view(qc.shape[0], qc.shape[1], 9)
+                os_.append(model.tcp_offsets(fc, now).reshape(-1, 9))
+                if i >= 30:
+                    break
+        os_ = torch.cat(os_)
+        model.z_mu.copy_(os_.mean(0)); model.z_sd.copy_(os_.std(0).clamp(min=1e-3))
+        print(f"[flow] TCP-offset normalization from {len(os_)} chunk steps: sd position "
+              f"{(model.z_sd[:3] * REL_M * 1000).cpu().numpy().round(1)} mm, sd rot6d median {model.z_sd[3:].median():.4f}")
+    elif args.head == "flow" and not args.init_vision:          # latent statistics for the flow normalization
         zs = []
         with torch.no_grad():
             for i, b in enumerate(tl):
@@ -224,6 +282,15 @@ def main():
 
     def step(b, train):
         z_hist = b["z_hist"].to(DEV); f_hist = b["finger_hist"].to(DEV)
+        if TS:                                                  # task space: the TCP history replaces the latents
+            with torch.no_grad():
+                qh = b["q_hist"].to(DEV)
+                z_hist = fk.forward(qh.reshape(-1, 7))[:, :9].view(qh.shape[0], qh.shape[1], 9)
+        def pad(x):                                             # padding noise of a motion-free history
+            if not TS:
+                return torch.randn_like(x) * PADDING_NOISE_STD
+            n = torch.zeros_like(x); n[..., :3] = torch.randn_like(x[..., :3]) * 0.001
+            return n
         cube, tape = b["cube_hist"].to(DEV), b["tape_goal"].to(DEV)
         B = z_hist.shape[0]
         tcp = None
@@ -241,7 +308,7 @@ def main():
             dm = torch.rand(B, device=DEV) < args.hist_drop
             if dm.any():
                 z_hist = z_hist.clone(); f_hist = f_hist.clone()
-                z_hist[dm, :-1] = z_hist[dm, -1:] + torch.randn_like(z_hist[dm, :-1]) * PADDING_NOISE_STD
+                z_hist[dm, :-1] = z_hist[dm, -1:] + pad(z_hist[dm, :-1])
                 f_hist[dm, :-1] = f_hist[dm, -1:]
                 if tcp is not None:
                     tcp = tcp.clone(); tcp[dm, :-1] = tcp[dm, -1:]
@@ -253,7 +320,11 @@ def main():
                 f_hist[sm, :-1] = f_hist[sm, -1:]
                 if tcp is not None:
                     tcp = tcp.clone(); tcp[sm, :-1] = tcp[sm, -1:]
-        if train and args.hist_noise > 0:
+        if train and TS and (args.arm_noise_mm > 0 or args.arm_noise_deg > 0):
+            n = torch.randn_like(z_hist)
+            n[..., :3] *= args.arm_noise_mm / 1000.0; n[..., 3:] *= math.radians(args.arm_noise_deg)
+            z_hist = z_hist + n
+        elif train and args.hist_noise > 0:
             z_hist = z_hist + torch.randn_like(z_hist) * args.hist_noise
         qc = b["q_chunk"].to(DEV)
         with torch.no_grad():
@@ -263,12 +334,41 @@ def main():
             tcp_true = fq[:, :3].view(B, K, 3)
             tcp_now = fk.forward(b["q_hist"][:, -1].to(DEV))[:, :3]
             closed = b["closed_now"].to(DEV) > 0.5
-            tgt = torch.where(closed[:, None], b["place_now"].to(DEV), b["obj_now"].to(DEV))
-            near = (tcp_now[:, :2] - tgt[:, :2]).norm(dim=-1) < args.near_mm / 1000
+            if OBJS:                                            # near the object the gripper is working on
+                sel0 = b["anc_sel"][:, 0].to(DEV); otrue = b["obj_true"].to(DEV)
+                tgt = otrue[torch.arange(B, device=DEV), sel0.clamp(max=len(OBJS) - 1)]
+                near = (sel0 < len(OBJS)) & ((tcp_now[:, :2] - tgt[:, :2]).norm(dim=-1) < args.near_mm / 1000)
+            else:
+                tgt = torch.where(closed[:, None], b["place_now"].to(DEV), b["obj_now"].to(DEV))
+                near = (tcp_now[:, :2] - tgt[:, :2]).norm(dim=-1) < args.near_mm / 1000
             w = torch.where(near, torch.full_like(tcp_now[:, 0], args.near_w), torch.ones_like(tcp_now[:, 0]))
             w = w / w.mean()
         wmean = lambda per: (w * per).mean()
-        if args.head == "flow":
+        if TS and args.head == "flow":                                  # flow matching on the TCP offsets
+            now = z_hist[:, -1]
+            with torch.no_grad():
+                x1 = model.normalize(model.tcp_offsets(f_true[..., :9], now))
+            x0 = torch.randn_like(x1)
+            tt = torch.sigmoid(torch.randn(B, device=DEV))
+            xt = (1 - tt)[:, None, None] * x0 + tt[:, None, None] * x1
+            v_hat, logit = model(z_hist, f_hist, cube, tape, tcp, x_t=xt, t=tt)
+            fit_loss = wmean(((v_hat - (x1 - x0)) ** 2).sum(-1).mean(-1))
+            z_est = model.tcp_from_offsets(model.denormalize(xt + (1 - tt)[:, None, None] * v_hat), now)
+            if train:
+                z_hat = z_est
+            else:                                                       # validation: deterministic samples
+                z_hat, _ = model(z_hist, f_hist, cube, tape, tcp, noise=torch.zeros_like(x1))
+            err_t = (z_hat[..., :3] - tcp_true).norm(dim=-1)
+            ang_t = rot6_angle(z_hat[..., 3:9] - f_true[..., 3:9])
+            per_t = ((err_t / 0.01) ** 2).mean(-1)
+            if args.rot_deg_per_cm > 0:
+                per_t = per_t + ((ang_t / math.radians(args.rot_deg_per_cm)) ** 2).mean(-1)
+            if args.posture_head and model.last_post is not None:
+                kv, lv = model.last_post
+                e2 = ((kv - f_true[..., 9:15]) / REL_M).pow(2).view(B, K, 2, 3).sum(-1)
+                lv = lv.clamp(-8, 8)
+                fit_loss = fit_loss + args.post_loss * (0.5 * (e2 * torch.exp(-lv) + 3 * lv)).mean()
+        elif args.head == "flow":
             x1 = model.normalize(z_true)
             x0 = torch.randn_like(x1)
             tt = torch.sigmoid(torch.randn(B, device=DEV))            # logit-normal: more weight to mid t
@@ -280,12 +380,46 @@ def main():
                 z_hat = z_est
             else:                                                     # validation: real (deterministic) samples
                 z_hat, _ = model(z_hist, f_hist, cube, tape, tcp, noise=torch.zeros_like(x1))
+        elif TS:
+            z_hat, logit = model(z_hist, f_hist, cube, tape, tcp)              # (B, K, 9) TCP chunk
+            z_est = z_hat
+            err_t = (z_hat[..., :3] - tcp_true).norm(dim=-1)                   # (B, K) m
+            ang_t = rot6_angle(z_hat[..., 3:9] - f_true[..., 3:9])             # (B, K) rad
+            per_t = ((err_t / 0.01) ** 2).mean(-1)
+            if args.rot_deg_per_cm > 0:
+                per_t = per_t + ((ang_t / math.radians(args.rot_deg_per_cm)) ** 2).mean(-1)
+            fit_loss = wmean(per_t)
+            if args.posture_head and model.last_post is not None:              # Gaussian NLL, one variance per key vector
+                kv, lv = model.last_post
+                e2 = ((kv - f_true[..., 9:15]) / REL_M).pow(2).view(B, K, 2, 3).sum(-1)    # (B, K, 2)
+                lv = lv.clamp(-8, 8)
+                fit_loss = fit_loss + args.post_loss * (0.5 * (e2 * torch.exp(-lv) + 3 * lv)).mean()
         else:
             z_hat, logit = model(z_hist, f_hist, cube, tape, tcp)
             z_est = z_hat
             fit_loss = wmean(((z_hat - z_true) ** 2).sum(-1).mean(-1))
         anc_l = torch.zeros((), device=DEV); anc_c = torch.zeros((), device=DEV); anc_t = torch.zeros((), device=DEV)
-        if args.anchor and model.last_anc is not None:
+        if args.anchor and model.last_anc is not None and OBJS:          # object-relative anchor (any task)
+            N = len(OBJS)
+            off, slog = model.split_anc(model.last_anc)                         # (B,K,N,3), (B,K,N+1)
+            sel = b["anc_sel"].to(DEV)                                           # (B, K), N = none
+            with torch.no_grad():
+                obs = xyz_denorm(cube[:, -1, :, :3])                             # (B, N, 3) what the core sees
+                off_l = (tcp_true[:, :, None] - obs[:, None]) / REL_M            # (B, K, N, 3)
+                otrue = b["obj_true"].to(DEV)                                    # (B, N, 3)
+                sc_ = sel.clamp(max=N - 1)
+                ot = otrue[torch.arange(B, device=DEV)[:, None], sc_]            # (B, K, 3)
+                m_o = (sel < N) & ((tcp_now[:, None, :2] - ot[..., :2]).norm(dim=-1) < args.anc_mm / 1000)
+            g = lambda x: torch.gather(x, 2, sc_[..., None, None].expand(-1, -1, 1, 3)).squeeze(2)   # (B, K, 3)
+            o_hat, o_lab = g(off), g(off_l)
+            l_o = F.smooth_l1_loss(o_hat, o_lab, reduction="none", beta=0.2).sum(-1)              # (B, K)
+            l_s = F.cross_entropy(slog.reshape(-1, N + 1), sel.reshape(-1))
+            anc_l = (l_o * m_o).sum() / m_o.sum().clamp(min=1) + args.sel_loss * l_s
+            with torch.no_grad():
+                e_o = (o_hat[:, -1] - o_lab[:, -1]).norm(dim=-1) * REL_M * 1000
+                anc_c = e_o[m_o[:, -1]].mean() if m_o[:, -1].any() else torch.zeros((), device=DEV)
+                anc_t = 100 * (slog.argmax(-1) == sel).float().mean()           # selection accuracy %
+        elif args.anchor and model.last_anc is not None:
             anc = model.last_anc                                                 # (B, K, 6), units of REL_M
             with torch.no_grad():
                 cube_obs = xyz_denorm(cube[:, -1, :3]); tape_obs = xyz_denorm(tape[:, :3])   # what the core sees
@@ -302,13 +436,16 @@ def main():
                 e_t = (anc[:, -1, 3:] - off_t[:, -1]).norm(dim=-1) * REL_M * 1000
                 anc_c = e_c[m_c].mean() if m_c.any() else torch.zeros((), device=DEV)
                 anc_t = e_t[m_t].mean() if m_t.any() else torch.zeros((), device=DEV)
-        aux = ((z_hat - z_true) ** 2).sum(-1).mean()
+        aux = per_t.mean() if TS else ((z_hat - z_true) ** 2).sum(-1).mean()   # TS: task-space loss (cm^2)
         tcp_l = torch.zeros((), device=DEV); tcp_mm = torch.zeros(K, device=DEV); near_mm = torch.zeros((), device=DEV)
         rot_deg = torch.zeros(K, device=DEV); near_deg = torch.zeros((), device=DEV)
         if readout is not None:
-            dfk = fk_error(emb, f_true, z_est if train else z_hat, z_true)            # (B, K, 18)
-            err = dfk[..., :3].norm(dim=-1)                                           # (B, K) metres
-            ang = rot6_angle(dfk[..., 3:9])                                           # (B, K) rad
+            if TS:
+                err, ang = err_t, ang_t
+            else:
+                dfk = fk_error(emb, f_true, z_est if train else z_hat, z_true)        # (B, K, 18)
+                err = dfk[..., :3].norm(dim=-1)                                       # (B, K) metres
+                ang = rot6_angle(dfk[..., 3:9])                                       # (B, K) rad
             per = ((err / 0.01) ** 2).mean(-1)                                        # cm^2
             if args.rot_deg_per_cm > 0:
                 per = per + ((ang / math.radians(args.rot_deg_per_cm)) ** 2).mean(-1)   # same units (1 cm ~ rot_deg)
@@ -316,21 +453,23 @@ def main():
             near_deg = torch.rad2deg(ang[near, -1]).mean() if near.any() else torch.zeros((), device=DEV)
             if args.head == "flow" and train:
                 per = per * tt                    # the one-step estimate is only meaningful near t = 1
-            tcp_l = wmean(per)
+            tcp_l = torch.zeros((), device=DEV) if TS else wmean(per)   # TS: already the fit loss
             tcp_mm = 1000 * err.mean(0)
             near_mm = 1000 * err[near, -1].mean() if near.any() else torch.zeros((), device=DEV)
         gc = b["grip_chunk"].to(DEV)
         gs = gc * (1 - 2 * args.grip_smooth) + args.grip_smooth if train else gc
         grip = F.binary_cross_entropy_with_logits(logit, gs)
         acc1 = ((logit[:, 0] > 0).float() == gc[:, 0]).float().mean()
-        gap = (z_hat - z_true).norm(dim=-1)
+        gap = err_t * MM if TS else (z_hat - z_true).norm(dim=-1)
         swap = torch.zeros((), device=DEV)
         if not train:                                     # does the decision depend on the images?
             perm = torch.roll(torch.arange(B, device=DEV), B // 2)
             z_sw, _ = (model(z_hist, f_hist, cube[perm], tape[perm], tcp, noise=torch.zeros_like(z_hat))
                        if args.head == "flow" else model(z_hist, f_hist, cube[perm], tape[perm], tcp))
-            swap = (z_sw[:, -1] - z_hat[:, -1]).norm(dim=-1).mean()
-        still = (z_hist[:, -1:] - z_true).norm(dim=-1)                 # 'stay where you are' baseline
+            swap = ((z_sw[:, -1, :3] - z_hat[:, -1, :3]).norm(dim=-1) * MM if TS else
+                    (z_sw[:, -1] - z_hat[:, -1]).norm(dim=-1)).mean()
+        still = ((z_hist[:, -1:, :3] - tcp_true).norm(dim=-1) * MM if TS          # 'stay where you are' baseline
+                 else (z_hist[:, -1:] - z_true).norm(dim=-1))
         loss = fit_loss + args.grip_lambda * grip + args.tcp_loss * tcp_l + args.anc_loss * anc_l
         return (loss, aux, grip, acc1, gap[:, 0].mean(), gap[:, -1].mean(), swap,
                 still[:, 0].mean(), still[:, -1].mean(), tcp_mm[0], tcp_mm[-1], near_mm, near.float().mean(),
@@ -357,13 +496,16 @@ def main():
             msg += (f"\n          TCP (readout, true mm): k=1 {m[9]:.1f}  k={K} {m[10]:.1f}  | near target "
                     f"({100 * m[12]:.0f}% of samples) k={K} {m[11]:.1f} mm\n          gripper orientation (deg): k=1 "
                     f"{m[13]:.2f}  k={K} {m[14]:.2f}  | near target k={K} {m[15]:.2f}")
-        if args.anchor:
+        if args.anchor and OBJS:
+            msg += (f"\n          ANCHORED TCP (k={K}, mm, selected object): {m[16]:.1f}  | target selection "
+                    f"{m[17]:.1f}%  (compare: residual readout near target {m[11]:.1f})")
+        elif args.anchor:
             msg += (f"\n          ANCHORED TCP (k={K}, mm): to the cube {m[16]:.1f}  to the place point {m[17]:.1f}  "
                     f"(compare: residual readout near target {m[11]:.1f})")
         score = {"aux": m[1], "val": m[1] + args.grip_lambda * m[2], "last": m[1],
                  "near": m[11],                              # TCP mm, last chunk step, samples near cube / place point
                  "tcp": m[10],                               # TCP mm, last chunk step, all samples
-                 "anc": m[11] + m[16] + m[17]}[args.select]  # residual near target + anchored (cube, place point)
+                 "anc": m[11] + m[16] + (0.1 * (100 - m[17]) if OBJS else m[17])}[args.select]  # residual near target + anchored (cube, place point)
         if args.select == "last" or score < best * 0.995:
             best, since = score, 0
             torch.save({"state_dict": model.state_dict(), "epoch": ep, "val_loss": float(m[0]),
@@ -382,7 +524,10 @@ def main():
                                    "tcp_loss": args.tcp_loss, "near_w": args.near_w, "near_mm": args.near_mm,
                                    "rot_deg_per_cm": args.rot_deg_per_cm, "coord": args.coord,
                                    "tok_dir": args.tok_dir, "pos_noise_mm": args.pos_noise_mm,
-                                   "tcp_noise_mm": args.tcp_noise_mm, "anchor": args.anchor}}, CKPT)
+                                   "tcp_noise_mm": args.tcp_noise_mm, "anchor": args.anchor,
+                                   "space": args.space, "posture_head": args.posture_head,
+                                   "objs": OBJS or None, "n_extra": N_EXTRA, "anc_rsel": args.anc_rsel,
+                                   "arm_noise_mm": args.arm_noise_mm, "arm_noise_deg": args.arm_noise_deg}}, CKPT)
             msg += "  -> best"
         else:
             since += 1

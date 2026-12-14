@@ -78,6 +78,6 @@ def load_any_encoder(path, device="cpu"):
         enc.load_state_dict(ck["model"]); in_hw = tuple(ck["in_hw"]); has_z = True
     else:
         enc = ObjectEncoder(n_obj=len(ck.get("objs", ("cube", "tape"))), norm=ck["norm"], pretrained=False,
-                            **(ck.get("backbone_kw") or {}))
+                            yaw_head=bool(ck.get("yaw_head", False)), **(ck.get("backbone_kw") or {}))
         enc.load_state_dict(ck["model"]); in_hw = tuple(ck["in_hw"]); has_z = False
     return enc.to(device).eval(), in_hw, has_z

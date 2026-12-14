@@ -32,8 +32,8 @@ import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
 HIDE_GROUP = 5
-MODES = ("random", "home", "hover_cube", "hover_tape")
-SEG_BG, SEG_CUBE, SEG_TAPE, SEG_ROBOT, SEG_OCC, SEG_OTHER = 0, 1, 2, 3, 4, 5
+MODES = ("random", "home", "hover_cube", "hover_tape", "hover_handle")
+SEG_BG, SEG_CUBE, SEG_TAPE, SEG_ROBOT, SEG_OCC, SEG_OTHER, SEG_HANDLE = 0, 1, 2, 3, 4, 5, 6
 
 
 # --------------------------------------------------------------------------- args
@@ -65,10 +65,19 @@ def parse_args(argv=None):
     g.add_argument("--ee_site", default="attachment_site", help="site used for hover IK (TCP if you have one)")
     g.add_argument("--cube", default="cube", help="body (free or static) or geom name")
     g.add_argument("--tape", default="place_target", help="body or geom name of the place target")
+    g.add_argument("--handle", default="", help="drawer task (TASK=drawer): geom of the drawer handle, labelled as a "
+                   "third object (e.g. drawer_handle); every sample then also randomizes how far the drawer is open")
+    g.add_argument("--p_cube_in_drawer", type=float, default=0.6,
+                   help="drawer task: probability the cube lies in the drawer (else on the table)")
     g.add_argument("--table_geom", default="table")
     g.add_argument("--table_z", type=float, default=None,
                    help="table top height [m]; default 0, or TABLE_HEIGHT of the --pick_gen scene")
     g.add_argument("--keyframe", default="home", help="keyframe for initial state ('' = qpos0)")
+    g.add_argument("--q_home", type=float, nargs="*", default=None,
+                   help="arm home posture (rad), e.g. the robots.yaml ik_seed of a non-FR3 arm; default = keyframe")
+    g.add_argument("--table_margin", type=float, default=0.04,
+                   help="cube / tape at least this far inside the table edge, if the scene module defines "
+                        "on_table(x, y, margin) (REAL_SCENE=1 diamond table); otherwise only --cube_xy / --tape_xy")
 
     g = p.add_argument_group("camera (defaults ~ RealSense colour stream)")
     g.add_argument("--width", type=int, default=640)
@@ -81,6 +90,9 @@ def parse_args(argv=None):
     g.add_argument("--cam_pos_std", type=float, default=0.01, help="extrinsic jitter, position std [m]")
     g.add_argument("--cam_rot_std", type=float, default=1.0, help="extrinsic jitter, rotation std [deg]")
     g.add_argument("--fovy_std", type=float, default=0.5)
+    g.add_argument("--cam_names", default="", help="comma list of scene cameras (e.g. camA,camB of REAL_SCENE=1): "
+                   "each sample uses one of them as the base pose (overrides --cam_name); its own housing "
+                   "(bodies rig_<camera>*) is hidden, the other cameras' housings stay visible")
 
     g = p.add_argument_group("objects")
     g.add_argument("--cube_xy", type=float, nargs=4, default=[0.35, 0.65, -0.25, 0.25], help="xmin xmax ymin ymax")
@@ -110,6 +122,11 @@ def parse_args(argv=None):
     g.add_argument("--p_shadow", type=float, default=0.2,
                    help="mild: probability lights cast (faint) shadows; the lab has diffuse ceiling light")
     g.add_argument("--save_depth", action="store_true")
+    g.add_argument("--jpeg_q", type=int, nargs=2, default=None, metavar=("LO", "HI"),
+                   help="store every RGB image after a JPEG round trip with a random quality in [LO, HI] "
+                        "(webcam MJPG stream); default = lossless PNG as before")
+    g.add_argument("--img_aug", action="store_true",
+                   help="per image: exposure / white-balance gain, gamma and sensor noise (webcam auto-exposure)")
     return p.parse_args(argv)
 
 
@@ -189,6 +206,18 @@ def jitter_colour(rng, rgb, dh=0.02, ds=0.15, dv=0.2):
     s = np.clip(s + rng.uniform(-ds, ds), 0, 1)
     v = np.clip(v + rng.uniform(-dv, dv), 0.05, 1)
     return np.array(colorsys.hsv_to_rgb(h, s, v))
+
+
+def apply_joint_eq(m, d):
+    """Set the follower joints of joint equalities (mimic joints, e.g. the 2F-140 four-bar linkage) from their
+    driver: y - y0 = c0 + c1 (x - x0) + ... (MuJoCo's joint equality), so a randomized gripper looks assembled."""
+    for e in range(m.neq):
+        if m.eq_type[e] != mujoco.mjtEq.mjEQ_JOINT or m.eq_obj2id[e] < 0:
+            continue
+        a1, a2 = m.jnt_qposadr[m.eq_obj1id[e]], m.jnt_qposadr[m.eq_obj2id[e]]
+        c = m.eq_data[e, :5]
+        x = d.qpos[a2] - m.qpos0[a2]
+        d.qpos[a1] = m.qpos0[a1] + c[0] + c[1] * x + c[2] * x ** 2 + c[3] * x ** 3 + c[4] * x ** 4
 
 
 def name(m, objtype, i):
@@ -314,10 +343,10 @@ class Obj:
         self.rgba0 = np.array([m.geom_rgba[g] if m.geom_matid[g] < 0 else m.mat_rgba[m.geom_matid[g]]
                                for g in self.geoms])
 
-    def set_pose(self, m, d, x, y, yaw):
+    def set_pose(self, m, d, x, y, yaw, z=None):
         q = quat_mul(yaw_quat(yaw), self.quat0)
         if self.qadr >= 0:
-            d.qpos[self.qadr:self.qadr + 3] = [x, y, self.pos0[2]]
+            d.qpos[self.qadr:self.qadr + 3] = [x, y, self.pos0[2] if z is None else z]
             d.qpos[self.qadr + 3:self.qadr + 7] = q
             d.qvel[:] = 0
         elif self.mocap >= 0:
@@ -375,13 +404,22 @@ class Scene:
             return [j for j in range(m.njnt) if re.fullmatch(rx, name(m, mujoco.mjtObj.mjOBJ_JOINT, j))
                     and m.jnt_bodyid[j] in self.robot_bodies]
         self.arm_j = joints(args.arm_joint_regex)
-        self.finger_j = [j for j in joints(args.finger_joint_regex) if j not in self.arm_j]
+        followers = {int(m.eq_obj1id[e]) for e in range(m.neq)
+                     if m.eq_type[e] == mujoco.mjtEq.mjEQ_JOINT and m.eq_obj2id[e] >= 0}
+        self.finger_j = [j for j in joints(args.finger_joint_regex) if j not in self.arm_j and j not in followers]
         if not self.arm_j:
             raise SystemExit("no arm joints matched --arm_joint_regex; run with --list")
         self.arm_q = m.jnt_qposadr[self.arm_j]
         self.arm_v = m.jnt_dofadr[self.arm_j]
         self.arm_lo, self.arm_hi = m.jnt_range[self.arm_j].T
         self.q_home = d.qpos[self.arm_q].copy()
+        if args.q_home:
+            if len(args.q_home) != len(self.arm_q):
+                raise SystemExit(f"--q_home has {len(args.q_home)} values, the arm {len(self.arm_q)} joints")
+            self.q_home = np.clip(args.q_home, self.arm_lo, self.arm_hi)
+            d.qpos[self.arm_q] = self.q_home
+            mujoco.mj_forward(m, d)
+            self.qpos_init = d.qpos.copy()
         if np.allclose(self.q_home, 0) and len(self.arm_q) == 7:   # no usable keyframe: FR3 ready pose
             self.q_home = np.clip([0, -0.3, 0, -2.2, 0, 2.0, 0.79], self.arm_lo, self.arm_hi)
             d.qpos[self.arm_q] = self.q_home
@@ -407,18 +445,35 @@ class Scene:
             raise SystemExit(f"ee_site '{args.ee_site}' not found; run with --list")
         self.cube = Obj(m, d, args.cube)
         self.tape = Obj(m, d, args.tape)
+        self.handle = Obj(m, d, args.handle) if args.handle else None
         self.cube_half_h = self.cube.pos0[2] - args.table_z if self.cube.bid >= 0 else 0.025
+        self.drawer = None
+        if args.handle:                                   # drawer task: the cabinet geometry from the scene module
+            self.drawer = getattr(self.pick, "DRAWER", None)
+            j = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "drawer_slide")
+            if self.drawer is None or j < 0:
+                raise SystemExit("--handle needs the drawer scene (TASK=drawer, build_scene.DRAWER, joint drawer_slide)")
+            self.slide_adr = m.jnt_qposadr[j]
+            self.cube_half_h = float(getattr(self.pick, "OBJECT_HALF_SIZE", 0.025))
         if not 0.005 < self.cube_half_h < 0.2:
             raise SystemExit(f"cube centre {self.cube.pos0[2]:.4f} m is not above table_z {args.table_z} m; "
                              "check --table_z / --cube")
 
-        cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, args.cam_name) if args.cam_name else -1
-        self.cam = cid if cid >= 0 else mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "vis_cam")
-        if m.cam_bodyid[self.cam] != 0:
-            raise SystemExit(f"camera '{args.cam_name}' is not fixed in the world; pick a world camera")
-        self.fovy0 = args.fovy or float(m.cam_fovy[self.cam])
-        self.cam_pos0 = m.cam_pos[self.cam].copy()
-        self.cam_quat0 = m.cam_quat[self.cam].copy()
+        cam_list = [c for c in args.cam_names.split(",") if c] or [args.cam_name]
+        self.cams = {}                                     # name -> (id, pos0, quat0, fovy0)
+        for cn in cam_list:
+            cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, cn) if cn else -1
+            if cid < 0 and args.cam_names:
+                raise SystemExit(f"--cam_names: camera '{cn}' not in the scene (REAL_SCENE=1?); run with --list")
+            cid = cid if cid >= 0 else mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "vis_cam")
+            if m.cam_bodyid[cid] != 0:
+                raise SystemExit(f"camera '{cn}' is not fixed in the world; pick a world camera")
+            self.cams[cn or "vis_cam"] = (cid, m.cam_pos[cid].copy(), m.cam_quat[cid].copy(),
+                                          args.fovy or float(m.cam_fovy[cid]))
+        # webcam housings (REAL_SCENE=1): bodies rig_<camera>*, hidden only in that camera's own image
+        self.rig_geoms = {cn: np.array([g for g in range(m.ngeom) if name(m, mujoco.mjtObj.mjOBJ_BODY,
+                          m.geom_bodyid[g]).startswith(f"rig_{cn}")], int) for cn in self.cams}
+        self.use_cam(next(iter(self.cams)))
         self.occ_mocap = [m.body_mocapid[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"vis_occ{i}")]
                           for i in range(args.n_occ)]
         self.occ_geoms = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"vis_occ{i}_geom") for i in range(args.n_occ)]
@@ -444,10 +499,12 @@ class Scene:
         self.cam_case_geoms = np.array([gi for gi in range(m.ngeom)
                                         if gi not in set(self.robot_geoms.tolist())
                                         and any(k in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[gi]) or "").lower()
-                                                for k in ("d435", "cam_", "camera"))], int)
+                                                for k in ("d435", "cam_", "camera"))
+                                        and not (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[gi]) or "").startswith("rig_")], int)
         if len(self.cam_case_geoms):
             m.geom_group[self.cam_case_geoms] = HIDE_GROUP
-        self.group0 = m.geom_group.copy()
+        self.group_base = m.geom_group.copy()
+        self.use_cam(self.cam_name)
         self.mat_rgba0 = m.mat_rgba.copy()
         self.mat_refl0 = m.mat_reflectance.copy()
         # pick_gen scene: table / floor material candidates, switched per sample (as in domain_rand.py)
@@ -466,6 +523,8 @@ class Scene:
         self.seg_lut[self.occ_geoms] = SEG_OCC
         self.seg_lut[self.cube.geoms] = SEG_CUBE
         self.seg_lut[self.tape.geoms] = SEG_TAPE
+        if self.handle is not None:
+            self.seg_lut[self.handle.geoms] = SEG_HANDLE
 
         self.modes, self.mode_p = parse_probs(args.mode_probs)
         self.r_rgb = mujoco.Renderer(m, args.height, args.width)
@@ -479,6 +538,17 @@ class Scene:
         self.opt.geomgroup[HIDE_GROUP] = 0
         self.jac_p = np.zeros((3, m.nv))
         self.jac_r = np.zeros((3, m.nv))
+
+    def use_cam(self, cn):
+        """Make camera `cn` the active one: base pose / fovy, and hide only its own housing."""
+        self.cam_name = cn
+        self.cam, self.cam_pos0, self.cam_quat0, self.fovy0 = self.cams[cn]
+        if hasattr(self, "group_base"):
+            m = self.m
+            m.geom_group[:] = self.group_base
+            if len(self.rig_geoms[cn]):
+                m.geom_group[self.rig_geoms[cn]] = HIDE_GROUP
+            self.group0 = m.geom_group.copy()
 
     # ------------------------------------------------------------------ posture
     def robot_collides(self):
@@ -526,8 +596,12 @@ class Scene:
             elif mode == "home":
                 q = np.clip(self.q_home + rng.normal(0, 0.15, len(lo)), lo, hi)
             else:
-                obj = cube_p if mode == "hover_cube" else tape_p
-                top = obj[2] + (self.cube_half_h if mode == "hover_cube" else 0.0)
+                if mode == "hover_handle":
+                    obj = self.handle.pos(d) if self.handle is not None else cube_p
+                    top = obj[2]
+                else:
+                    obj = cube_p if mode == "hover_cube" else tape_p
+                    top = obj[2] + (self.cube_half_h if mode == "hover_cube" else 0.0)
                 tgt = np.array([obj[0] + rng.normal(0, a.hover_xy_std), obj[1] + rng.normal(0, a.hover_xy_std),
                                 top + rng.uniform(*a.hover_h)])
                 q0 = np.clip(self.q_home + rng.normal(0, 0.3, len(lo)), lo, hi)
@@ -537,6 +611,7 @@ class Scene:
             d.qpos[self.arm_q] = q
             for j in self.finger_j:
                 d.qpos[m.jnt_qposadr[j]] = rng.uniform(*m.jnt_range[j])
+            apply_joint_eq(m, d)
             mujoco.mj_forward(m, d)
             if d.site_xpos[self.ee][2] < a.table_z + 0.01 or self.robot_collides():
                 continue
@@ -570,9 +645,8 @@ class Scene:
         m.light_pos[:], m.light_diffuse[:], m.light_ambient[:], m.light_specular[:] = (x.copy() for x in self.light0)
         m.light_castshadow[:] = self.shadow0
         m.vis.headlight.diffuse, m.vis.headlight.ambient = self.head0
-        m.cam_pos[self.cam] = self.cam_pos0
-        m.cam_quat[self.cam] = self.cam_quat0
-        m.cam_fovy[self.cam] = self.fovy0
+        for cid, p0, q0, f0 in self.cams.values():
+            m.cam_pos[cid], m.cam_quat[cid], m.cam_fovy[cid] = p0, q0, f0
         m.mat_rgba[:] = self.mat_rgba0
         m.mat_reflectance[:] = self.mat_refl0
         if self.table_mats:
@@ -722,7 +796,7 @@ class Scene:
         self.r_seg.update_scene(self.d, camera=self.cam, scene_option=self.opt)
         lab = self.seg_counts(self.r_seg.render())
         m.geom_group[:] = self.group0
-        return int((lab == (SEG_CUBE if obj is self.cube else SEG_TAPE)).sum())
+        return int((lab == (SEG_CUBE if obj is self.cube else (SEG_HANDLE if obj is self.handle else SEG_TAPE))).sum())
 
     def sample(self, idx, seed, variant=-1):
         """variant >= 0: paired renders. The scene (objects, table, lights, camera) comes from the
@@ -733,15 +807,41 @@ class Scene:
         ra = rng if variant < 0 else np.random.default_rng([seed, idx, 1000 + variant])
         d.qpos[:] = self.qpos_init
         d.qvel[:] = 0
+        if len(self.cams) > 1:                             # scene stream: both variants of a pair use the same camera
+            self.use_cam(list(self.cams)[rng.integers(len(self.cams))])
         self.randomize_appearance(rng, ra)
 
-        for _ in range(100):
+        ok_xy = getattr(self.pick, "on_table", None) if self.pick is not None else None
+        D, opening, in_drawer = self.drawer, 0.0, False
+        if D is not None:                              # drawer task: closed / open as the task leaves it / anything
+            r_ = rng.random()
+            opening = 0.0 if r_ < 0.3 else (D["open"] if r_ < 0.7 else rng.uniform(0.0, D["travel"]))
+            d.qpos[self.slide_adr] = -opening
+            in_drawer = rng.random() < a.p_cube_in_drawer
+            pk = self.pick
+
+            ext = max(opening, D["open"])              # the drawer's path when the task opens it, even if closed now
+
+            def off_cabinet(xy, mg=0.03):              # not on the cabinet nor where the drawer is / will be pulled
+                pl = pk.drawer_from_world([xy[0], xy[1], 0.0])
+                return not (-ext - mg < pl[0] < D["board_x1"] + mg and abs(pl[1]) < D["board_y"] + mg)
+        for _ in range(200):
             c = [rng.uniform(*a.cube_xy[:2]), rng.uniform(*a.cube_xy[2:])]
             t = [rng.uniform(*a.tape_xy[:2]), rng.uniform(*a.tape_xy[2:])]
+            if in_drawer:
+                ix0, ix1 = D["in_x"]; h_ = self.cube_half_h
+                cl = [rng.uniform(ix0 + h_ + 0.01, ix1 - h_ - 0.01) - opening,
+                      rng.uniform(-D["in_y"] + h_ + 0.01, D["in_y"] - h_ - 0.01), D["bottom_z"] + h_]
+                c = list(self.pick.drawer_to_world(cl)[:2])
+            if ok_xy is not None and not (ok_xy(*c, a.table_margin) and ok_xy(*t, a.table_margin)):
+                continue
+            if D is not None and not (off_cabinet(t) and (in_drawer or off_cabinet(c))):
+                continue
             if np.hypot(c[0] - t[0], c[1] - t[1]) >= a.min_sep:
                 break
         yaw = np.deg2rad(rng.uniform(-a.cube_yaw_deg, a.cube_yaw_deg))
-        self.cube.set_pose(m, d, *c, yaw)
+        cz = None if D is None else (D["bottom_z"] if in_drawer else a.table_z) + self.cube_half_h
+        self.cube.set_pose(m, d, *c, yaw, z=cz)
         self.tape.set_pose(m, d, *t, 0.0)
         if self.distractor_geoms:
             if rng.random() < a.p_distractor:
@@ -777,10 +877,17 @@ class Scene:
 
         out = {"rgb": rgb, "seg": lab, "depth": depth}
         fid = idx if variant < 0 else 2 * idx + variant
+        if a.jpeg_q or a.img_aug:
+            out["rgb"] = webcam_look(rgb, a, np.random.default_rng([seed, idx, 5000 + max(variant, 0)]))
         lbl = {"idx": fid, "scene": idx, "variant": variant, "mode": MODES.index(mode), "full_occ": full,
+               "cam_id": list(self.cams).index(self.cam_name),
                "q": d.qpos[self.arm_q].copy(), "ee_pos": d.site_xpos[self.ee].copy(),
                "cam_pos": cam_pos, "cam_xmat": cam_xmat, "K": K}
-        for key, obj, sid in (("cube", self.cube, SEG_CUBE), ("tape", self.tape, SEG_TAPE)):
+        objs = [("cube", self.cube, SEG_CUBE), ("tape", self.tape, SEG_TAPE)]
+        if self.handle is not None:
+            objs.append(("handle", self.handle, SEG_HANDLE))
+            lbl["drawer_open"] = opening
+        for key, obj, sid in objs:
             p = obj.pos(d)
             uv, dep = project(p, cam_pos, cam_xmat, K)
             n_vis = int((lab == sid).sum())
@@ -793,6 +900,22 @@ class Scene:
         lbl["cube_yaw"] = yaw
         lbl["ee_cube_dist"] = float(np.linalg.norm(lbl["ee_pos"] - lbl["cube_pos"]))
         return out, lbl
+
+
+def webcam_look(rgb, a, rng):
+    """Image-only augmentation (labels unchanged): auto-exposure / white balance, gamma, noise, MJPG compression."""
+    x = rgb.astype(np.float32) / 255.0
+    if a.img_aug:
+        x = x * rng.uniform(0.75, 1.25) * rng.uniform(0.92, 1.08, 3)          # exposure, white balance
+        x = np.clip(x, 0, 1) ** rng.uniform(0.8, 1.25)                        # gamma
+        x = x + rng.normal(0, rng.uniform(0.0, 0.02), x.shape)                # sensor noise
+    x = (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
+    if a.jpeg_q:
+        import io
+        buf = io.BytesIO()
+        Image.fromarray(x).save(buf, format="JPEG", quality=int(rng.integers(a.jpeg_q[0], a.jpeg_q[1] + 1)))
+        x = np.array(Image.open(buf).convert("RGB"))
+    return x
 
 
 # --------------------------------------------------------------------------- io
@@ -850,7 +973,7 @@ def main(argv=None):
     lbl_path = os.path.join(args.out, f"labels_{args.start:06d}.npz")
     np.savez(lbl_path, **arr)
     meta = {"args": vars(args), "modes": MODES, "width": args.width, "height": args.height,
-            "seg_ids": {"bg": SEG_BG, "cube": SEG_CUBE, "tape": SEG_TAPE, "robot": SEG_ROBOT,
+            "seg_ids": {"bg": SEG_BG, "cube": SEG_CUBE, "tape": SEG_TAPE, "robot": SEG_ROBOT, "handle": SEG_HANDLE,
                         "occluder": SEG_OCC, "other": SEG_OTHER},
             "uv_convention": "continuous pixels, pixel i spans [i, i+1), v down",
             "cube_center_z": float(arr["cube_pos"][:, 2].mean()), "tape_center_z": float(arr["tape_pos"][:, 2].mean())}

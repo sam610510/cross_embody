@@ -70,6 +70,7 @@ ap.add_argument("--refine", type=int, default=5,
                 help="evaluation also reports g + this many TCP-IK steps (the learned pose as the IK seed)")
 ap.add_argument("--seed", type=int, default=None,
                 help="seed for the pose sampling, the split and the training (None = not seeded, old behaviour)")
+ap.add_argument("--out", default="", help="checkpoint path (default checkpoints/stage2_posture_<robot><tag>.pt)")
 ap.add_argument("--cache_tag", default="",
                 help="appended to the pair-cache file name (a new arm / a clean rerun builds its own pairs)")
 args = ap.parse_args()
@@ -81,7 +82,9 @@ MM_PER_LATENT = 347.0
 S_PSI = math.radians(args.s_psi_deg)
 S_Z = args.s_p * 1000.0 / MM_PER_LATENT
 CACHE = os.path.join(R, "cache", f"posture_pairs_{args.robot}_u{args.n_uniform}_t{args.n_tabletop}_p{args.n_pool}{args.cache_tag}.pt")
-CKPT = os.path.join(R, "checkpoints", f"stage2_posture_{args.robot}{args.tag}.pt")
+CKPT = args.out or os.path.join(R, "checkpoints", f"stage2_posture_{args.robot}{args.tag}.pt")
+CKPT = CKPT if os.path.isabs(CKPT) else os.path.join(R, CKPT)
+os.makedirs(os.path.dirname(CKPT), exist_ok=True)
 
 
 def phys(enc, q, grad=False):
@@ -134,9 +137,15 @@ def build(fk, emb, enc_n, lim_f):
     with torch.enable_grad():                  # this sampler runs a gradient-based IK
         q_tab_f = T.sample_tabletop_fr3(fk, args.n_tabletop).detach()
     ft = fk.forward(q_tab_f)
-    seeds = torch.tensor([[np.pi, -1.57, 1.57, -1.57, -1.57, 0.0], [0.0, -1.57, 1.57, -1.57, -1.57, 0.0],
-                          [np.pi / 2, -1.57, 1.57, -1.57, -1.57, 0.0], [-np.pi / 2, -1.57, 1.57, -1.57, -1.57, 0.0]],
-                         device=DEV)
+    # IK seeds: the arm's robots.yaml ik_seed with the base joint turned to 4 directions (for the UR5e this is
+    # exactly the former hard-coded set [pi | 0 | pi/2 | -pi/2, -1.57, 1.57, -1.57, -1.57, 0])
+    import yaml
+    rc = yaml.safe_load(open(T.ROBOTS_YAML))[args.robot]
+    lim_n = torch.tensor(np.asarray(T.TGT_JOINT_LIMITS, float).reshape(-1, 2), dtype=torch.float32, device=DEV)
+    s0 = torch.tensor(rc.get("ik_seed") or lim_n.mean(1).clamp(-np.pi, np.pi).tolist(), dtype=torch.float32, device=DEV)
+    seeds = s0.repeat(4, 1)
+    seeds[:, 0] = torch.tensor([np.pi, 0.0, np.pi / 2, -np.pi / 2], device=DEV)
+    seeds = torch.max(torch.min(seeds, lim_n[:, 1]), lim_n[:, 0])
     best_q, best_e = None, None
     for s in seeds:
         qq = tcp_ik(enc_n, s[None].repeat(len(ft), 1), ft[:, :3], ft[:, 3:9], iters=60)

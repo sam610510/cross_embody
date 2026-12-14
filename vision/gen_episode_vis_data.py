@@ -10,6 +10,9 @@ mix it with the random-scene data. Frames are sampled with emphasis on the grasp
   in hand     gripper closed                                       (closing, lifting, carrying, lowering)
   other       the rest of the episode                              (--p_other of these)
 Appearance is randomized per episode like the training renders (table, lights, arm colour, camera mount jitter).
+DRAWER task (TASK=drawer, pass --handle drawer_handle): the drawer opening (drawer_open), the cube orientation
+(object_quat) and the place point of every frame are replayed; the handle is labelled as a third object, the cube yaw
+(world, from object_quat) is stored as cube_yaw; frames near the handle count as 'near grasp' too.
 
   cd ~/cross_embody/vision
   python gen_episode_vis_data.py $P --episodes ~/cross_embody/fr3_pick_gen/datasets/expert_pp_v3/data/chunk-000 \\
@@ -63,6 +66,8 @@ def worker(job):
         place = np.asarray(df["place_xyz"].iloc[0], float)
         quat = np.stack(df["object_quat"].values) if "object_quat" in df else None
         closed = df["gripper_closed"].values > 0.5
+        opening = df["drawer_open"].values if "drawer_open" in df else None
+        hxyz = np.stack(df["handle_xyz"].values) if "handle_xyz" in df else None
         rng = np.random.default_rng([a.seed, e])
         for k, sc in enumerate(scenes):
             m, d = sc.m, sc.d
@@ -80,6 +85,8 @@ def worker(job):
             d.qpos[sc.arm_q] = st[i, :len(sc.arm_q)]
             mujoco.mj_forward(m, d)
             dist = np.linalg.norm(d.site_xpos[sc.ee] - ob[i]) * 1000
+            if hxyz is not None:                                   # drawer task: at the handle is a grasp too
+                dist = min(dist, np.linalg.norm(d.site_xpos[sc.ee] - hxyz[i]) * 1000)
             special = closed[i] or dist < a.near
             if (special and i % a.every == 0) or (not special and rng.random() < a.p_other):
                 keep.append((i, 2 if (dist < a.near and not closed[i]) else (0 if closed[i] else 1)))
@@ -91,6 +98,8 @@ def worker(job):
                     d.qpos[m.jnt_qposadr[j]] = st[i, len(sc.arm_q)]
                 d.qpos[sc.cube.qadr:sc.cube.qadr + 3] = ob[i]
                 d.qpos[sc.cube.qadr + 3:sc.cube.qadr + 7] = quat[i] if quat is not None else sc.cube.quat0
+                if opening is not None and getattr(sc, "slide_adr", None) is not None:
+                    d.qpos[sc.slide_adr] = -float(opening[i])
                 mujoco.mj_forward(m, d)
                 cp, cx = d.cam_xpos[sc.cam].copy(), d.cam_xmat[sc.cam].copy()
                 K = G.intrinsics(sc.a.width, sc.a.height, m.cam_fovy[sc.cam])
@@ -103,13 +112,21 @@ def worker(job):
                 lbl = {"idx": fid, "scene": e, "variant": -1, "mode": mode, "full_occ": False,
                        "q": d.qpos[sc.arm_q].copy(), "ee_pos": d.site_xpos[sc.ee].copy(),
                        "cam_pos": cp, "cam_xmat": cx, "K": K}
-                for key, obj, sid in (("cube", sc.cube, G.SEG_CUBE), ("tape", sc.tape, G.SEG_TAPE)):
+                objs = [("cube", sc.cube, G.SEG_CUBE), ("tape", sc.tape, G.SEG_TAPE)]
+                if getattr(sc, "handle", None) is not None:
+                    objs.append(("handle", sc.handle, G.SEG_HANDLE))
+                    lbl["drawer_open"] = float(opening[i]) if opening is not None else 0.0
+                for key, obj, sid in objs:
                     p = obj.pos(d)
                     uv, dep = G.project(p, cp, cx, K)
                     n_vis = int((lab == sid).sum()); n_iso = sc.isolated_count(obj)
                     lbl.update({f"{key}_pos": p, f"{key}_uv": uv, f"{key}_depth": dep, f"{key}_npix": n_iso,
                                 f"{key}_vis": n_vis / n_iso if n_iso > 0 else 0.0})
-                lbl["cube_yaw"] = 0.0
+                if quat is not None:                                  # world yaw of the cube (mod 90 is what counts)
+                    w_, x_, y_, z_ = quat[i]
+                    lbl["cube_yaw"] = float(np.arctan2(2 * (w_ * z_ + x_ * y_), 1 - 2 * (y_ * y_ + z_ * z_)))
+                else:
+                    lbl["cube_yaw"] = 0.0
                 lbl["ee_cube_dist"] = float(np.linalg.norm(lbl["ee_pos"] - lbl["cube_pos"]))
                 labels[k].append(lbl)
             fid += 1

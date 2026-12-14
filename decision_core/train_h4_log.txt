@@ -1,0 +1,146 @@
+[init] device = cuda
+300 episodes total -> 240 train / 60 val
+[init] n_heads=4  trunk params: 2,059,072
+[dagger] starts at epoch 15, every 10 epochs, 20x150 steps
+[ep   0] (  7.3s) train_loss=0.09151  val_loss=0.07670
+         -> new best (task_loss=0.07670)
+[ep   1] (  7.3s) train_loss=0.05817  val_loss=0.03902
+         -> new best (task_loss=0.03902)
+[ep   2] (  7.3s) train_loss=0.02331  val_loss=0.00763
+         -> new best (task_loss=0.00763)
+[ep   3] (  7.3s) train_loss=0.00362  val_loss=0.00104
+         -> new best (task_loss=0.00104)
+[ep   4] (  7.3s) train_loss=0.00070  val_loss=0.00015
+         -> new best (task_loss=0.00015)
+[ep   5] (  7.3s) train_loss=0.00036  val_loss=0.00009
+         -> new best (task_loss=0.00009)
+[ep   6] (  7.3s) train_loss=0.00033  val_loss=0.00008
+         -> new best (task_loss=0.00008)
+[ep   7] (  7.3s) train_loss=0.00032  val_loss=0.00013
+[ep   8] (  7.4s) train_loss=0.00032  val_loss=0.00007
+         -> new best (task_loss=0.00007)
+[ep   9] (  7.3s) train_loss=0.00031  val_loss=0.00008
+[ep  10] (  7.3s) train_loss=0.00031  val_loss=0.00009
+[ep  11] (  7.3s) train_loss=0.00031  val_loss=0.00007
+         -> new best (task_loss=0.00007)
+[ep  12] (  7.4s) train_loss=0.00030  val_loss=0.00006
+         -> new best (task_loss=0.00006)
+[ep  13] (  7.4s) train_loss=0.00030  val_loss=0.00007
+[ep  14] (  7.3s) train_loss=0.00030  val_loss=0.00006
+[dagger] collecting (epoch 15)...
+[dagger] 3000 samples (11.5s)
+[ep  15] ( 20.0s) train_loss=0.00033  val_loss=0.00007
+[ep  16] (  8.7s) train_loss=0.00032  val_loss=0.00008
+[ep  17] (  8.6s) train_loss=0.00032  val_loss=0.00007
+[ep  18] (  8.6s) train_loss=0.00032  val_loss=0.00008
+[ep  19] (  8.6s) train_loss=0.00032  val_loss=0.00007
+[ep  20] (  8.4s) train_loss=0.00031  val_loss=0.00007
+[ep  21] (  8.6s) train_loss=0.00031  val_loss=0.00008
+[ep  22] (  8.6s) train_loss=0.00031  val_loss=0.00007
+[ep  23] (  8.6s) train_loss=0.00031  val_loss=0.00006
+[ep  24] (  8.6s) train_loss=0.00031  val_loss=0.00006
+         -> new best (task_loss=0.00006)
+[dagger] collecting (epoch 25)...
+[dagger] 3000 samples (11.4s)
+[ep  25] ( 20.3s) train_loss=0.00033  val_loss=0.00007
+[ep  26] (  8.6s) train_loss=0.00031  val_loss=0.00007
+[ep  27] (  8.6s) train_loss=0.00031  val_loss=0.00008
+[ep  28] (  8.7s) train_loss=0.00031  val_loss=0.00007
+[ep  29] (  8.6s) train_loss=0.00031  val_loss=0.00006
+[ep  30] (  8.5s) train_loss=0.00030  val_loss=0.00006
+[ep  31] (  8.7s) train_loss=0.00030  val_loss=0.00007
+[ep  32] (  8.4s) train_loss=0.00030  val_loss=0.00006
+[ep  33] (  8.7s) train_loss=0.00030  val_loss=0.00006
+         -> new best (task_loss=0.00006)
+[ep  34] (  8.6s) train_loss=0.00029  val_loss=0.00007
+[dagger] collecting (epoch 35)...
+[dagger] 3000 samples (11.5s)
+[ep  35] ( 20.3s) train_loss=0.00031  val_loss=0.00006
+         -> new best (task_loss=0.00006)
+[ep  36] (  8.7s) train_loss=0.00030  val_loss=0.00006
+[ep  37] (  9.0s) train_loss=0.00029  val_loss=0.00007
+[ep  38] (  9.0s) train_loss=0.00029  val_loss=0.00006
+[ep  39] (  8.7s) train_loss=0.00029  val_loss=0.00006
+[ep  40] (  8.7s) train_loss=0.00029  val_loss=0.00006
+[ep  41] (  8.7s) train_loss=0.00029  val_loss=0.00006
+[ep  42] (  8.7s) train_loss=0.00029  val_loss=0.00006
+[ep  43] (  8.4s) train_loss=0.00029  val_loss=0.00006
+[ep  44] (  8.6s) train_loss=0.00028  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[dagger] collecting (epoch 45)...
+[dagger] 3000 samples (11.5s)
+[ep  45] ( 20.4s) train_loss=0.00029  val_loss=0.00006
+[ep  46] (  8.7s) train_loss=0.00028  val_loss=0.00006
+[ep  47] (  8.7s) train_loss=0.00028  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  48] (  8.5s) train_loss=0.00028  val_loss=0.00005
+[ep  49] (  8.8s) train_loss=0.00028  val_loss=0.00005
+[ep  50] (  8.8s) train_loss=0.00028  val_loss=0.00006
+[ep  51] (  8.8s) train_loss=0.00028  val_loss=0.00006
+[ep  52] (  8.5s) train_loss=0.00028  val_loss=0.00005
+[ep  53] (  8.8s) train_loss=0.00027  val_loss=0.00006
+[ep  54] (  8.4s) train_loss=0.00027  val_loss=0.00005
+[dagger] collecting (epoch 55)...
+[dagger] 3000 samples (11.4s)
+[ep  55] ( 20.1s) train_loss=0.00028  val_loss=0.00006
+[ep  56] (  8.7s) train_loss=0.00028  val_loss=0.00006
+[ep  57] (  8.4s) train_loss=0.00028  val_loss=0.00005
+[ep  58] (  8.7s) train_loss=0.00027  val_loss=0.00006
+[ep  59] (  8.7s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  60] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[ep  61] (  8.5s) train_loss=0.00027  val_loss=0.00006
+[ep  62] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[ep  63] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[ep  64] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[dagger] collecting (epoch 65)...
+[dagger] 3000 samples (11.4s)
+[ep  65] ( 20.1s) train_loss=0.00028  val_loss=0.00005
+[ep  66] (  8.8s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  67] (  8.4s) train_loss=0.00027  val_loss=0.00005
+[ep  68] (  8.5s) train_loss=0.00027  val_loss=0.00005
+[ep  69] (  8.8s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  70] (  8.8s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  71] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  72] (  8.8s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  73] (  8.8s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  74] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[dagger] collecting (epoch 75)...
+[dagger] 3000 samples (11.4s)
+[ep  75] ( 20.0s) train_loss=0.00028  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  76] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  77] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[ep  78] (  8.5s) train_loss=0.00027  val_loss=0.00005
+         -> new best (task_loss=0.00005)
+[ep  79] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  80] (  8.6s) train_loss=0.00026  val_loss=0.00005
+[ep  81] (  8.4s) train_loss=0.00027  val_loss=0.00005
+[ep  82] (  8.6s) train_loss=0.00026  val_loss=0.00005
+[ep  83] (  8.7s) train_loss=0.00026  val_loss=0.00005
+[ep  84] (  8.9s) train_loss=0.00026  val_loss=0.00005
+[dagger] collecting (epoch 85)...
+[dagger] 3000 samples (11.4s)
+[ep  85] ( 19.7s) train_loss=0.00028  val_loss=0.00005
+[ep  86] (  8.6s) train_loss=0.00027  val_loss=0.00005
+[ep  87] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  88] (  8.6s) train_loss=0.00027  val_loss=0.00005
+[ep  89] (  8.6s) train_loss=0.00027  val_loss=0.00005
+[ep  90] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[ep  91] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  92] (  8.8s) train_loss=0.00027  val_loss=0.00005
+[ep  93] (  8.6s) train_loss=0.00027  val_loss=0.00005
+[ep  94] (  8.7s) train_loss=0.00027  val_loss=0.00005
+[dagger] collecting (epoch 95)...
+[dagger] 3000 samples (11.4s)
+[ep  95] ( 20.0s) train_loss=0.00029  val_loss=0.00005
+[ep  96] (  8.6s) train_loss=0.00029  val_loss=0.00005
+[ep  97] (  8.8s) train_loss=0.00029  val_loss=0.00005
+[ep  98] (  8.8s) train_loss=0.00029  val_loss=0.00005
+[ep  99] (  8.7s) train_loss=0.00029  val_loss=0.00005
+[done]

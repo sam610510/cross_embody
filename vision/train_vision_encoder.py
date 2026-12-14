@@ -22,9 +22,10 @@ import torch.nn.functional as F
 from PIL import Image, ImageFilter
 from torch.utils.data import DataLoader, Dataset
 
-from vision_encoder import ObjectEncoder, heatmap_target, uv_to_world
+from vision_encoder import ObjectEncoder, heatmap_target, uv_to_world, yaw_from_vec
 
-OBJS = ("cube", "tape")
+OBJS = ("cube", "tape")          # replaced by --objs (e.g. cube,tape,handle for the drawer task)
+YAW_OBJS = ()                     # objects with a yaw label <obj>_yaw (--yaw_objs), trained with the yaw head
 
 
 # --------------------------------------------------------------------------- data
@@ -41,7 +42,8 @@ def load_dir(d):
 
 def load_dirs(dirs):
     Ls, metas = zip(*[load_dir(d) for d in dirs])
-    L = {k: np.concatenate([l[k] for l in Ls]) for k in Ls[0]}
+    keys = [k for k in Ls[0] if all(k in l for l in Ls)]          # keys every dataset has (random-scene / episode data)
+    L = {k: np.concatenate([l[k] for l in Ls]) for k in keys}
     return L, metas[0]
 
 
@@ -71,9 +73,16 @@ class VisDataset(Dataset):
         img = np.array(img, np.uint8)
         uv = np.stack([(L[f"{k}_uv"][i] - self.off) * self.scale for k in OBJS]).astype(np.float32)
         vis = np.array([L[f"{k}_vis"][i] for k in OBJS], np.float32)
+        # yaw target (cos 4psi, sin 4psi) + mask (only objects in YAW_OBJS whose label exists)
+        yt = np.zeros((len(OBJS), 3), np.float32)
+        for j, k in enumerate(OBJS):
+            if k in YAW_OBJS and f"{k}_yaw" in L:
+                a4 = 4.0 * float(L[f"{k}_yaw"][i])
+                yt[j] = [np.cos(a4), np.sin(a4), 1.0]
         if self.train:
             img = self.augment(img, uv)
-        return torch.from_numpy(img).permute(2, 0, 1).contiguous(), torch.from_numpy(uv), torch.from_numpy(vis), i
+        return (torch.from_numpy(img).permute(2, 0, 1).contiguous(), torch.from_numpy(uv), torch.from_numpy(vis),
+                torch.from_numpy(yt), i)
         # uint8 (3, H, W); converted to float and photometrically augmented on the GPU (gpu_photometric)
 
     def augment(self, img, uv):
@@ -114,11 +123,14 @@ def evaluate(model, loader, L, meta, ds, dev, vis_thr, amp):
     model.eval()
     uv_all = np.zeros((len(L["idx"]), len(OBJS), 2))
     vp_all = np.zeros((len(L["idx"]), len(OBJS)))
-    for img, _, _, i in loader:
+    yaw_all = np.zeros((len(L["idx"]), len(OBJS), 2))
+    for img, _, _, _, i in loader:
         with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
             out = model(img.to(dev, non_blocking=True).float() / 255.0)
         uv_all[i.numpy()] = out["uv"].float().cpu().numpy()
         vp_all[i.numpy()] = torch.sigmoid(out["vis_logit"].float()).cpu().numpy()
+        if "yaw" in out:
+            yaw_all[i.numpy()] = out["yaw"].float().cpu().numpy()
     uv_full = uv_all / ds.scale + ds.off
     rep = {}
     modes = meta["modes"]
@@ -142,6 +154,10 @@ def evaluate(model, loader, L, meta, ds, dev, vis_thr, amp):
         part = vis & (L[f"{name}_vis"] <= 0.9)
         if part.any():
             r["partly_occluded_mm_median"] = float(np.median(mm[part]))
+        if name in YAW_OBJS and f"{name}_yaw" in L and model.yaw_head and vis.any():
+            d = yaw_from_vec(yaw_all[:, k]) - np.asarray(L[f"{name}_yaw"], float)
+            d = np.degrees(np.abs((d + np.pi / 4) % (np.pi / 2) - np.pi / 4))       # mod 90 deg
+            r["yaw_deg_median"], r["yaw_deg_p95"] = float(np.median(d[vis])), float(np.percentile(d[vis], 95))
         rep[name] = r
     return rep, uv_full, vp_all
 
@@ -150,7 +166,8 @@ def fmt(rep):
     s = []
     for k, r in rep.items():
         s.append(f"{k}: {r['mm_median']:.1f}/{r['mm_mean']:.1f}/{r['mm_p95']:.1f} mm (med/mean/p95), "
-                 f"{r['px_median']:.2f} px, vis_acc {r['vis_acc']:.3f}")
+                 f"{r['px_median']:.2f} px, vis_acc {r['vis_acc']:.3f}"
+                 + (f", yaw {r['yaw_deg_median']:.1f}/{r['yaw_deg_p95']:.1f} deg" if "yaw_deg_median" in r else ""))
     return " | ".join(s)
 
 
@@ -185,7 +202,11 @@ def main():
     ap.add_argument("--dino_repo", default="facebookresearch/dinov2")
     ap.add_argument("--init", default="", help="start from the weights of any encoder checkpoint (e.g. the e2e "
                     "vision_encoder_v3.pt): every tensor with the same name and shape is copied, DINOv2 excluded")
+    ap.add_argument("--objs", default="cube,tape", help="objects (heatmaps), e.g. cube,tape,handle (drawer task)")
+    ap.add_argument("--yaw_objs", default="", help="objects with a yaw head target, e.g. cube")
+    ap.add_argument("--w_yaw", type=float, default=0.5, help="yaw loss weight (1 - cos of the 4-fold angle error)")
     a = ap.parse_args()
+    global OBJS, YAW_OBJS
 
     dev = torch.device("cuda" if torch.cuda.is_available() and not a.cpu else "cpu")
     amp = dev.type == "cuda"
@@ -194,6 +215,10 @@ def main():
 
     Lv, meta = load_dirs(a.val)
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False) if a.ckpt else None
+    OBJS = tuple(ck.get("objs", OBJS)) if ck is not None else tuple(o for o in a.objs.split(",") if o)
+    YAW_OBJS = tuple(ck.get("yaw_objs", ())) if ck is not None else tuple(o for o in a.yaw_objs.split(",") if o)
+    yaw_head = bool(YAW_OBJS)
+    print(f"objects {OBJS} | yaw head for {YAW_OBJS or '-'}")
     if ck is not None:
         roi, in_hw, norm = ck["roi"], ck["in_hw"], ck["norm"]
         a.backbone, a.dino_hw, a.dino_repo = (ck.get("backbone_kw") or {}).get("backbone", "resnet18"), \
@@ -205,7 +230,8 @@ def main():
     assert in_hw[0] % 16 == 0 and in_hw[1] % 16 == 0, "input H, W must be divisible by 16"
 
     bkw = {"backbone": a.backbone, "dino_hw": list(a.dino_hw), "dino_repo": a.dino_repo}
-    model = ObjectEncoder(n_obj=len(OBJS), norm=norm, pretrained=ck is None and not a.no_pretrained, **bkw).to(dev)
+    model = ObjectEncoder(n_obj=len(OBJS), norm=norm, pretrained=ck is None and not a.no_pretrained, yaw_head=yaw_head,
+                          **bkw).to(dev)
     if a.init and ck is None:
         src = torch.load(a.init, map_location="cpu", weights_only=False)
         src = src.get("encoder") or src.get("model")
@@ -246,7 +272,7 @@ def main():
     for ep in range(a.max_epochs):
         model.train()
         t0, run = time.time(), np.zeros(3)
-        for it, (img, uv, vis, _) in enumerate(dl_t):
+        for it, (img, uv, vis, yt, _) in enumerate(dl_t):
             img = img.to(dev, non_blocking=True).float() / 255.0
             if not a.no_aug:
                 img = gpu_photometric(img)
@@ -263,6 +289,10 @@ def main():
             l_hm = ((-(tgt.flatten(2) * logp).sum(-1)) * m).sum() / m.sum().clamp_min(1)
             l_vis = F.binary_cross_entropy_with_logits(out["vis_logit"].float(), m)
             loss = l_uv + a.w_hm * l_hm + a.w_vis * l_vis
+            if yaw_head:                                                     # only where the object is seen
+                yt = yt.to(dev); my = m * yt[..., 2]
+                l_yaw = ((1 - (out["yaw"].float() * yt[..., :2]).sum(-1)) * my).sum() / my.sum().clamp_min(1)
+                loss = loss + a.w_yaw * l_yaw
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -278,13 +308,14 @@ def main():
                 break
         run /= max(1, len(dl_t) if not a.max_steps else step)
         rep, _, _ = evaluate(model, dl_v, Lv, meta, ds_v, dev, a.vis_thr, amp)
-        score = rep["cube"]["mm_median"] + rep["tape"]["mm_median"]
+        score = sum(rep[o]["mm_median"] for o in OBJS) + sum(0.5 * rep[o].get("yaw_deg_median", 0.0) for o in YAW_OBJS)
         hist.append({"epoch": ep, "loss_uv": run[0], "loss_hm": run[1], "loss_vis": run[2], **rep})
         flag = ""
         if score < best:
             best, bad, flag = score, 0, " *"
             torch.save({"model": model.state_dict(), "backbone_kw": bkw, "roi": roi, "in_hw": in_hw, "norm": norm,
-                        "objs": OBJS, "epoch": ep, "val": rep, "args": vars(a)}, os.path.join(a.out, "best.pt"))
+                        "objs": OBJS, "yaw_objs": YAW_OBJS, "yaw_head": yaw_head, "epoch": ep, "val": rep,
+                        "args": vars(a)}, os.path.join(a.out, "best.pt"))
         else:
             bad += 1
         print(f"ep {ep:3d} {time.time() - t0:5.0f}s | uv {run[0]:.3f} hm {run[1]:.3f} vis {run[2]:.3f} | "
@@ -292,7 +323,7 @@ def main():
         json.dump(hist, open(os.path.join(a.out, "history.json"), "w"), indent=1)
         if bad >= a.patience or (a.max_steps and step >= a.max_steps):
             break
-    print(f"best val (cube+tape median mm): {best:.2f} -> {os.path.join(a.out, 'best.pt')}")
+    print(f"best val (sum of median mm + 0.5 x yaw deg): {best:.2f} -> {os.path.join(a.out, 'best.pt')}")
 
 
 if __name__ == "__main__":

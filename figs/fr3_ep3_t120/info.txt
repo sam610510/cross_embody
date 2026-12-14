@@ -1,0 +1,7 @@
+columns: camera image | DINOv2 PCA | DINOv2 similarity to the cube patch (camera A) | ResNet detail PCA | fused PCA | cube heatmap | tape heatmap
+cam A cube: keypoint (543.2, 256.9) px, confidence 0.82  err 0.1 px
+cam A tape: keypoint (444.5, 401.7) px, confidence 0.83  err 0.1 px
+cam B cube: keypoint (457.2, 226.7) px, confidence 0.83  err 0.2 px
+cam B tape: keypoint (634.1, 237.1) px, confidence 0.81  err 0.0 px
+triangulated cube: (0.413, 0.072, 0.025) m, true (0.413, 0.072, 0.025), error 0.1 mm
+triangulated tape: (0.623, 0.204, 0.000) m, true (0.623, 0.204, 0.000), error 0.1 mm

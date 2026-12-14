@@ -254,7 +254,23 @@ def main():
     anc_store = [None]
     if blend.on:
         print(f"[anchor] the core's final approach uses its anchor head (k={blend.k})")
-    zarm = lambda q: emb(fk.forward(q)[:, :18])[0]
+    TS = cfg.get("space", "latent") == "tcp"           # task-space core: TCP history in, TCP chunk out
+    if TS:
+        zarm = lambda q: fk.forward(q)[0, :9]
+        print("[dagger] TASK-SPACE core: TCP history, the core's output is the TCP intent (no inverse decode)")
+    else:
+        zarm = lambda q: emb(fk.forward(q)[:, :18])[0]
+
+    def goal_tcp(o_, qt):
+        """the core's output for this step -> FR3 TCP intent (1, >=9)"""
+        if TS:
+            return o_.reshape(1, -1)[:, :9]
+        return fk.forward(inverse_decode(o_[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1]))
+
+    def pad0(z0):
+        if TS:                                         # motion-free start: 1 mm position noise, as in training
+            return z0 + torch.cat([torch.randn(3, device=z0.device) * 0.001, torch.zeros(6, device=z0.device)])
+        return z0 + torch.randn_like(z0) * PADDING_NOISE_STD
     use_tcp = bool(cfg.get("use_tcp", False))
 
     # base dataset: the TRAIN split only (val stays untouched for evaluation)
@@ -437,7 +453,7 @@ def main():
         # ---- 1) policy rollout up to the branch point
         qt = torch.tensor(np.asarray(q0, np.float32)[None], device=DEV)
         z0 = zarm(qt)
-        zh = [z0 + torch.randn_like(z0) * PADDING_NOISE_STD for _ in range(TH - 1)] + [z0.clone()]
+        zh = [pad0(z0) for _ in range(TH - 1)] + [z0.clone()]
         fh = [float(d.qpos[g_qadr]) if g_qadr is not None else 0.0] * TH
         last_uv[0] = None
         gstate[0] = False
@@ -500,8 +516,7 @@ def main():
                         return o[0], torch.sigmoid(l[0])
                     o_, p_c = runner(step, predict_s)
                     want = p_c.item() > 0.5
-                    q_goal = inverse_decode(o_[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1])
-                    f_goal = fk.forward(q_goal)
+                    f_goal = goal_tcp(o_, qt)
                     pos_t = f_goal[:, :3]
                     if blend.on and XYZ:
                         pos_t = blend(f_goal[0, :3], anc_store[0], tcp.copy(), xyz_now["cube"], xyz_now["tape"],
@@ -638,8 +653,7 @@ def main():
                         trig = "bad_open"; break
                     if want and grip_closed and not held and t_shut is not None and k - t_shut > args.regrasp_wait:
                         trig = "regrasp"; break
-                    q_goal = inverse_decode(o_[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1])
-                    f_goal = fk.forward(q_goal)
+                    f_goal = goal_tcp(o_, qt)
                     pos_t = f_goal[:, :3]
                     if blend.on and XYZ:                    # the core's final approach: anchor head
                         pos_t = blend(f_goal[0, :3], anc_store[0], tcp.copy(), xyz_now["cube"], xyz_now["tape"],
@@ -759,8 +773,7 @@ def main():
                     reason = "open"; break
                 if step >= t_post:
                     reason = "post_t"; break
-            q_goal = inverse_decode(o_[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1])
-            f_goal = fk.forward(q_goal)
+            f_goal = goal_tcp(o_, qt)
             q_goal = torch.max(torch.min(tcp_ik(fk, qt, f_goal[:, :3], f_goal[:, 3:9]), lim[:, 1]), lim[:, 0])
             q_c = shaper(qt[0].cpu().numpy(), q_goal[0].cpu().numpy())
             if post:
@@ -863,8 +876,7 @@ def main():
                 o_, p_c = runner(step2, predict2)
                 if p_c.item() <= 0.5:                               # wants to open: the expert takes over here
                     why_hb = "hb_open"; break
-                q_goal = inverse_decode(o_[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1])
-                f_goal = fk.forward(q_goal)
+                f_goal = goal_tcp(o_, qt)
                 q_goal = torch.max(torch.min(tcp_ik(fk, qt, f_goal[:, :3], f_goal[:, 3:9]), lim[:, 1]), lim[:, 0])
                 q_c = shaper(qt[0].cpu().numpy(), q_goal[0].cpu().numpy())
                 rows.append(row(q_c, True, 3, cube, place, expert=0.0))

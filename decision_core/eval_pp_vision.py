@@ -10,6 +10,13 @@ the cube / tape latents, and the core reads
 
 Scene appearance per episode as in the training renders (render_episodes.py), or --clean.
 
+--control generic (task-space cores, space = tcp): the GENERIC control layer of eval_drawer.py (generic_control.py,
+arm_io.py) -- the same frozen layer for every arm and every task: per step one optimisation of the core's TCP intent
+(+ its posture hint if the core has a posture head) + table clearance + joint limits + continuity, inside the
+per-step velocity box. Other arms start at a collision-free pose with the FR3 start TCP, its branch chosen with the
+FR3 start posture as the hint. --control newarm (default for other arms) = the learned / rule-based NewArm layer.
+  ... --robot ur5e_menagerie --control generic --ckpt checkpoints/decision_core_vision_xyz_tcp_..._x3t4.pt
+
 Run (same scene flags as render_episodes.py):
   P="--pick_gen $HOME/cross_embody/fr3_pick_gen/scripts --scene_module build_scene --cam_name d435"
   A="--ee_site tcp_site --cube object --table_geom table_top --width 768 --height 432"
@@ -66,9 +73,37 @@ ap.add_argument("--no_ensemble", action="store_true")
 ap.add_argument("--ens_m", type=float, default=0.1)
 add_anchor_args(ap)
 add_arm_args(ap)
+ap.add_argument("--control", choices=["auto", "ik", "generic", "newarm"], default="auto",
+                help="auto: FR3 -> ik (tcp_ik), other arms -> newarm; generic = the generic control layer (any arm)")
+ap.add_argument("--gc_scene", choices=["table", "none"], default="table",
+                help="generic control: obstacles the control layer knows (the table top, or none)")
+ap.add_argument("--gc_vlim", type=float, default=1.0, help="generic control: velocity box factor (0 = off)")
+ap.add_argument("--gc_threads", type=int, default=2)
+ap.add_argument("--posture", choices=["head", "fixed", "none"], default="head",
+                help="generic control: posture hint from the core's posture head (if it has one)")
+ap.add_argument("--sigma_fixed", type=float, default=0.02)
+ap.add_argument("--start_hint", type=int, default=1,
+                help="generic control, other arms: choose the start branch with the FR3 start posture as the hint")
 ap.add_argument("--smooth", type=float, default=0.5)
 ap.add_argument("--accel_steps", type=int, default=8)
-ap.add_argument("--video", type=int, default=0, help="save the d435 view of the first N episodes")
+ap.add_argument("--video", type=int, default=0, help="save the d435 view of the first N episodes (with --only: of those episodes)")
+ap.add_argument("--video_layout", choices=["cam", "composite", "views"], default="cam",
+                help="composite (two-camera xyz cores): left = third-person view of arm and task, right = camera A over "
+                     "camera B (what the image encoder sees), with a status line; views (two-camera cores): for slides -- "
+                     "an overview video that shows both cameras and the task (no sites / TCP marker, no text) and one "
+                     "composite: overview + camera A + camera B")
+ap.add_argument("--ov_view", type=float, nargs=3, default=[2.3, 180.0, -20.0], metavar=("DIST", "AZIM", "ELEV"),
+                help="--video_layout views: overview camera distance [m], azimuth, elevation [deg]")
+ap.add_argument("--ov_lookat", type=float, nargs=3, default=[0.35, 0.0, 0.25])
+ap.add_argument("--ov_table", choices=["on", "off"], default="off",
+                help="--video_layout views: in the overview only (no effect on physics or the two cameras) stretch the table "
+                     "top out to the cameras -- the robot-base side stays -- with a leg right under each camera")
+ap.add_argument("--view", type=float, nargs=3, default=[1.75, 150.0, -28.0], metavar=("DIST", "AZIM", "ELEV"),
+                help="--video_layout composite: third-person camera distance [m], azimuth, elevation [deg]")
+ap.add_argument("--fig_dir", default="",
+                help="two-camera cores: save perception figures (camera image, DINOv2 PCA, ResNet detail PCA, fused PCA, "
+                     "cube / tape heatmaps) at the steps --fig_steps of every episode run (use with --only)")
+ap.add_argument("--fig_steps", type=int, nargs="*", default=[0, 60, 120])
 ap.add_argument("--overlay", action="store_true",
                 help="with --video: draw what the perception gives the core -- cube (red) / tape (green) heatmaps, "
                      "the raw encoder keypoint (circle), the keypoint the core actually gets after the hold (cross), the "
@@ -81,6 +116,18 @@ ap.add_argument("--video_dir", default=None)
 ap.add_argument("--reflex", type=float, default=0.0,
                 help="emulate the FR3 collision reflex: stop the episode (failure 'collision') when an OPEN gripper / the "
                      "arm presses on the cube or the table with more than this normal force [N] (e.g. 20); 0 = only report")
+ap.add_argument("--encoder", default="",
+                help="image encoder to use instead of the one the core was trained with (e.g. the REAL_SCENE "
+                     "fine-tuned vision/runs/vis_real_fr3/best.pt); the decision core itself is unchanged")
+ap.add_argument("--cube_gate_mm", type=float, default=0.0,
+                help="coord xyz, OBJECT PERMANENCE while the gripper is open (the cube does not move by itself): a new "
+                     "cube position farther than this [mm] from the current one is ignored unless it stays there for "
+                     "--cube_gate_n steps (a real push). 0 = off (old behaviour). Deployable: needs nothing but the images")
+ap.add_argument("--cube_gate_n", type=int, default=5)
+ap.add_argument("--carry_lock", action="store_true",
+                help="coord xyz: while the gripper is closed the cube moves with the gripper -> cube = TCP (forward "
+                     "kinematics) + the cube-TCP offset at the close, instead of re-triangulating a cube that the "
+                     "fingers hide from side cameras. Deployable (joint encoders + the grasp-time estimate)")
 ap.add_argument("--encoder_kp", default="",
                 help="for an ORACLE-trained core: feed it the keypoints of this image encoder instead of the exact ones "
                      "(visibility 1, no z, no hold) -- same core, real perception")
@@ -101,8 +148,15 @@ ap.add_argument("--succ_yaw_deg", type=float, default=10.0,
 ap.add_argument("--trace", type=int, default=0,
                 help="print a step-by-step trace (every --trace_every steps) for the first N episodes")
 ap.add_argument("--trace_every", type=int, default=10)
+ap.add_argument("--ep_seed", action="store_true",
+                help="re-seed numpy and torch at every episode (start pose, padding noise, IK restarts) so --only N gives the "
+                     "same episode as the full run; off = old behaviour (results comparable with earlier logs)")
 ap.add_argument("--only", type=int, nargs="*", default=None,
                 help="run only these episode indices (same targets / start poses as in the full run), e.g. --only 5 10 13")
+REAL = os.environ.get("REAL_SCENE", "0") == "1"
+if REAL:     # lab scene: targets only in the usable region (on the diamond table, seen by both webcams, brain range)
+    from build_scene import REAL_USABLE_XY as _U
+    ap.set_defaults(cube_x=list(_U[:2]), cube_y=list(_U[2:]), place_x=list(_U[:2]), place_y=list(_U[2:]))
 args, rest = ap.parse_known_args()
 if args.robot != "fr3":                        # same scene, the robots.yaml arm instead of the FR3 (build_scene_arm.py)
     import yaml
@@ -120,11 +174,12 @@ XYZ = torch.load(os.path.join(R, args.ckpt) if not os.path.isabs(args.ckpt) else
                  weights_only=False)["config"].get("coord", "uv") == "xyz"
 gB = None
 if XYZ:
-    from render_encode_2cam import CAM_A, CAM_B, LOOKAT
+    from render_encode_2cam import CAM_A, CAM_B, cam_args, REAL_CAM_NAMES
     from triangulate import triangulate
-    _cam = ["--width", "960", "--height", "540", "--fovy", "42", "--cam_name=", "--cam_lookat", *map(str, LOOKAT)]
-    g = G.parse_args(rest + ["--n_occ", "0", "--p_distractor", "0"] + _cam + ["--cam_pos", *map(str, CAM_A)])
-    gB = G.parse_args(rest + ["--n_occ", "0", "--p_distractor", "0"] + _cam + ["--cam_pos", *map(str, CAM_B)])
+    g = G.parse_args(rest + ["--n_occ", "0", "--p_distractor", "0"] + cam_args(0, 960, 540))
+    gB = G.parse_args(rest + ["--n_occ", "0", "--p_distractor", "0"] + cam_args(1, 960, 540))
+    if REAL:
+        CAM_A, CAM_B = REAL_CAM_NAMES
 
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 VSTEP = torch.tensor([2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26], device=DEV) / CONTROL_HZ
@@ -167,6 +222,8 @@ def load(path):
         return core, c, enc, in_hw
     if c.get("oracle_kp"):
         return core, c, None, (g.height, g.width)
+    if args.encoder:
+        c["encoder_ckpt"] = args.encoder if os.path.isabs(args.encoder) else os.path.join(R, args.encoder)
     enc, in_hw, _ = load_any_encoder(c["encoder_ckpt"], DEV)
     return core, c, enc, in_hw
 
@@ -181,9 +238,30 @@ def main():
     if XYZ:
         print(f"[vision] coord xyz: cameras A {CAM_A} and B {CAM_B}, 960x540, triangulated; the 'kp err' numbers "
               f"below are 3D errors in mm")
+    if REAL:
+        print(f"[scene] REAL_SCENE=1: lab table / webcams; cube x {args.cube_x} y {args.cube_y}, "
+              f"place x {args.place_x} y {args.place_y}")
     fk, emb, _, _ = load_frozen_stage1(device=DEV)
     UR = args.robot != "fr3"                               # (UR = any new arm)
-    if UR:                                                 # cross-arm: the new arm's joints / tracker / gripper / IK
+    CONTROL = args.control if args.control != "auto" else ("newarm" if UR else "ik")
+    if (CONTROL == "newarm" and not UR) or (CONTROL == "ik" and UR):
+        raise SystemExit(f"--control {CONTROL} is not for --robot {args.robot}")
+    gc, gc_geoms, track, gstats = None, [], [], []
+    if CONTROL == "generic":
+        from decision_core.arm_io import SimArm
+        from decision_core.generic_control import GenericControl, BoxScene
+        from fk_encoder.fk_encoder import FKEncoder
+        torch.set_num_threads(args.gc_threads)
+    if UR and CONTROL == "generic":                       # the generic layer: the arm's own FK / limits / servo only
+        arm = SimArm(m, d, args.robot, DEV, CONTROL_HZ, SIM_HZ)
+        qadr, vadr, trk = arm.qadr, arm.vadr, arm.trk
+        jnt_ids = arm_act = grip_act = g_qadr = lim = None
+        tcp_fk = arm.feat
+        import build_scene as _BSF                         # FR3 pick scene: the FR3 start sampler (same stream as FR3)
+        m_f = _BSF.build_model(); d_f = mujoco.MjData(m_f)
+        fj_f = resolve_joint_and_actuator_ids(m_f)[0]
+        o_adr_f = m_f.jnt_qposadr[mujoco.mj_name2id(m_f, mujoco.mjtObj.mjOBJ_JOINT, "object_freejoint")]
+    elif UR:                                               # cross-arm: the new arm's joints / tracker / gripper / IK
         arm = NewArm(sc, fk, emb, args, DEV, CONTROL_HZ, SIM_HZ, OBJECT_HALF_SIZE)
         qadr, vadr, trk = arm.qadr, arm.vadr, arm.trk
         jnt_ids = arm_act = grip_act = g_qadr = lim = None
@@ -194,6 +272,23 @@ def main():
         trk = JointTracker(m, qadr, vadr, FR3_TAU, actuator_ids=arm_act)
         lim = torch.tensor(m.jnt_range[jnt_ids], dtype=torch.float32, device=DEV)
         tcp_fk = fk.forward
+    if CONTROL == "generic":
+        enc_c = FKEncoder(args.robot if UR else "fr3", os.path.join(R, "configs", "robots.yaml"), project_root=R,
+                          device="cpu")
+        lim_np = arm.lim if UR else m.jnt_range[jnt_ids].astype(np.float64)
+        wrap_np = arm.wrap if UR else np.zeros(len(jnt_ids), bool)
+        vst = arm.vstep if UR else VSTEP.cpu().numpy()
+        gc = GenericControl(enc_c, lim_np, wrap_np, BoxScene())
+        if args.gc_scene == "table":
+            gc_geoms = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")]
+            gc_geoms = [x for x in gc_geoms if x >= 0]
+        if gc_geoms:
+            gc.scene.update_from_mujoco(m, d, gc_geoms)
+        print(f"[control] generic ({args.robot}): scene model {args.gc_scene} {len(gc_geoms)} box(es), velocity box "
+              f"x{args.gc_vlim}, posture hint {args.posture}, start branch from the FR3 start posture: "
+              f"{'yes' if args.start_hint and UR else 'no'}")
+    else:
+        print(f"[control] {CONTROL} ({args.robot})")
     finger_now = (lambda: arm.finger()) if UR else (lambda: float(d.qpos[g_qadr]) if g_qadr is not None else 0.0)
     o_adr = sc.cube.qadr
     obj = sc.cube.bid
@@ -208,7 +303,16 @@ def main():
               f"residual only > {1000 * blend.r_out:.0f} mm")
     print(f"[vision] {args.ckpt}  K={K}  token {'kp+z' if cfg['use_z'] else 'kp'}  encoder {cfg['encoder_ckpt']} "
           f"input {in_hw}  appearance {'clean' if args.clean else 'randomized'}")
-    zarm = arm.z if UR else (lambda q: emb(fk.forward(q)[:, :18])[0])
+    TS = cfg.get("space", "latent") == "tcp"                # task-space core: TCP in, TCP out, no latent at all
+    if CONTROL == "generic" and not TS:
+        raise SystemExit("--control generic needs a task-space core (config space = tcp, e.g. x3t4)")
+    has_post = bool(getattr(core, "posture_head", False)) and CONTROL == "generic" and args.posture != "none"
+    from decision_core.vision_core import REL_M
+    if TS:                                                 # the arm's TCP as the decision layer sees it (new arm:
+        zarm = lambda q: tcp_fk(q)[0, :9]                  # control-layer tilt / landing offset taken out)
+        print("[vision] TASK-SPACE core: TCP history in, TCP chunk out -- no arm latent, the posture is the control layer's")
+    else:
+        zarm = arm.z if UR else (lambda q: emb(fk.forward(q)[:, :18])[0])
     use_tcp = bool(cfg.get("use_tcp", False))
     rng_t = np.random.default_rng(args.seed + 200)
 
@@ -273,7 +377,8 @@ def main():
 
     def tcp_tok(q):                     # TCP of the shared FK, projected with the (calibrated) camera
         if XYZ:                         # ... or, with two cameras, the TCP position itself
-            return tcp_tokens(arm.enc_u if UR else fk, q, None, None, None, cfg["n_freq"], coord="xyz")[0]
+            return tcp_tokens((arm.enc if CONTROL == "generic" else arm.enc_u) if UR else fk, q, None, None, None,
+                              cfg["n_freq"], coord="xyz")[0]
         Kc = torch.tensor(G.intrinsics(g.width, g.height, m.cam_fovy[sc.cam]), dtype=torch.float32, device=DEV)
         cp = torch.tensor(d.cam_xpos[sc.cam], dtype=torch.float32, device=DEV)
         cx = torch.tensor(d.cam_xmat[sc.cam], dtype=torch.float32, device=DEV)
@@ -286,6 +391,62 @@ def main():
         print(f"[vision] oracle-trained core fed with ENCODER keypoints ({args.encoder_kp}), vis = 1, no z")
     if oracle:
         print("[vision] ORACLE keypoints (exact projections, no image, no encoder) -- diagnostic upper bound")
+
+    gate = {"acc": None, "cand": None, "n": 0, "off": None, "closed": False}
+
+    def cube_filter(q_new):
+        """object permanence for the cube (--cube_gate_mm, --carry_lock); returns the position the core gets"""
+        tcp = d.site_xpos[sc.ee].copy()
+        if gstate[0]:                                          # gripper closed: the cube travels with it
+            if not args.carry_lock:
+                return q_new
+            if gate["off"] is None:
+                ref = gate["acc"] if gate["acc"] is not None else (q_new if q_new is not None else tcp)
+                gate["off"] = ref - tcp
+            gate["closed"] = True
+            return tcp + gate["off"]
+        if gate["closed"]:                                     # just released: the cube is where it was carried to
+            gate["closed"] = False
+            if gate["off"] is not None:
+                gate["acc"] = tcp + gate["off"]
+            gate["off"], gate["cand"], gate["n"] = None, None, 0
+        if q_new is None or args.cube_gate_mm <= 0 or gate["acc"] is None:
+            if q_new is not None:
+                gate["acc"] = q_new
+            return gate["acc"]
+        r = args.cube_gate_mm / 1000.0
+        if np.linalg.norm(q_new - gate["acc"]) <= r:
+            gate["acc"], gate["cand"], gate["n"] = q_new, None, 0
+        else:                                                  # an outlier -- or the cube really moved
+            if gate["cand"] is not None and np.linalg.norm(q_new - gate["cand"]) <= r:
+                gate["n"] += 1
+            else:
+                gate["cand"], gate["n"] = q_new, 1
+            if gate["n"] >= args.cube_gate_n:
+                gate["acc"], gate["cand"], gate["n"] = gate["cand"], None, 0
+        return gate["acc"]
+
+    tgate = {"acc": None, "cand": None, "n": 0}
+    tape_dev = [0.0]                                       # largest error of the tape position the core got [mm]
+
+    def tape_filter(q_new):
+        """the place target never moves: same gate as the cube (--cube_gate_mm), for the whole episode -- the arm
+        carrying the cube over it hides it from the side cameras exactly when the placement is decided"""
+        if q_new is None or tgate["acc"] is None:
+            if q_new is not None:
+                tgate["acc"] = q_new
+            return tgate["acc"]
+        r = args.cube_gate_mm / 1000.0
+        if np.linalg.norm(q_new - tgate["acc"]) <= r:
+            tgate["acc"], tgate["cand"], tgate["n"] = q_new, None, 0
+        else:
+            if tgate["cand"] is not None and np.linalg.norm(q_new - tgate["cand"]) <= r:
+                tgate["n"] += 1
+            else:
+                tgate["cand"], tgate["n"] = q_new, 1
+            if tgate["n"] >= args.cube_gate_n:
+                tgate["acc"], tgate["cand"], tgate["n"] = tgate["cand"], None, 0
+        return tgate["acc"]
 
     def see_xyz():
         mB, dB = scB.m, scB.d
@@ -313,9 +474,14 @@ def main():
         for k, key in enumerate(("cube", "tape")):
             plane = (OBJECT_HALF_SIZE if not gstate[0] else None) if k == 0 else 0.0
             pr = xyz_now[key] if (k == 0 and gstate[0] and xyz_now[key] is not None) else None   # cube in the hand
-            q_, info = triangulate(uv[:, k], conf[:, k], cams, plane_z=plane, min_w=0.3, prior=pr)
+            q_raw, info = triangulate(uv[:, k], conf[:, k], cams, plane_z=plane, min_w=0.3, prior=pr)
+            q_ = cube_filter(q_raw) if (k == 0 and (args.cube_gate_mm > 0 or args.carry_lock)) else q_raw
+            if k == 1 and args.cube_gate_mm > 0:
+                q_ = tape_filter(q_raw)
             if q_ is not None:
-                xyz_now[key] = q_; v = len(info["views"]) / 2.0
+                xyz_now[key] = q_; v = len(info["views"]) / 2.0 if q_raw is not None else 0.0
+                if k == 0 and args.carry_lock and gstate[0]:
+                    v = 1.0        # cube in the hand: its position is known from the arm -> 'seen' for the core
             else:                                                              # not observable: hold the last one
                 v = 0.0
                 if xyz_now[key] is None:
@@ -323,7 +489,149 @@ def main():
             toks.append(xyz_tokens(torch.tensor(xyz_now[key], dtype=torch.float32, device=DEV),
                                    torch.tensor(v, device=DEV), cfg["n_freq"]))
             vis.append(v)
+        if xyz_now["tape"] is not None:
+            tape_dev[0] = max(tape_dev[0], float(np.linalg.norm(xyz_now["tape"][:2] - np.asarray(sc.tape.pos(d))[:2]) * 1000))
+        last_imgs[0] = imgs
+        if args.fig_dir:
+            if figc[0] in args.fig_steps:
+                from vision_figures import dump
+                tp = [d.xpos[obj].copy(), np.asarray(sc.tape.pos(d))]
+                uvt = np.array([[G.project(pp, cp, cm, Kc)[0] for pp in tp] for (Kc, cp, cm) in cams])
+                od = os.path.join(args.fig_dir, f"{args.robot}_ep{figc[1]}_t{figc[0]:03d}")
+                pth = dump(enc, x, imgs, uv, conf, uvt, od, xyz=[xyz_now["cube"], xyz_now["tape"]], xyz_true=tp)
+                print(f"    [fig] {pth}", flush=True)
+            figc[0] += 1
         return torch.stack(toks), torch.tensor(vis, device=DEV), imgs[0]
+
+    last_imgs = [None]
+    figc = [0, -1]                                        # (step within the episode, episode) for --fig_dir
+    r3 = [None]
+
+    vw = {}                                               # --video_layout views: renderers, options, frames
+
+    def views_frames():
+        """clean frames for slides: camera A, camera B (sites hidden) and an overview with both cameras drawn"""
+        if not vw:
+            m.vis.global_.offwidth = max(m.vis.global_.offwidth, 1280)
+            m.vis.global_.offheight = max(m.vis.global_.offheight, 720)
+            vw["r_ov"] = mujoco.Renderer(m, 720, 1280)
+            cam = mujoco.MjvCamera(); cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.lookat[:] = args.ov_lookat; cam.distance, cam.azimuth, cam.elevation = args.ov_view
+            vw["cam"] = cam
+            for key, s_ in (("A", sc), ("B", scB)):
+                o_ = mujoco.MjvOption()
+                o_.geomgroup[:] = s_.opt.geomgroup; o_.flags[:] = s_.opt.flags
+                o_.sitegroup[:] = 0                                              # no TCP / other site markers
+                vw["opt" + key] = o_
+            o_ = mujoco.MjvOption(); o_.geomgroup[:] = sc.opt.geomgroup; o_.sitegroup[:] = 0
+            vw["opt_ov"] = o_
+            vw["frames"] = {"cameraA": [], "cameraB": [], "overview": []}
+        out = {}
+        for key, s_ in (("A", sc), ("B", scB)):
+            s_.r_rgb.update_scene(s_.d, camera=s_.cam, scene_option=vw["opt" + key])
+            out["camera" + key] = s_.r_rgb.render().copy()
+        r = vw["r_ov"]
+        tg = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, g.table_geom)
+        grow = args.ov_table == "on" and m.geom_type[tg] == mujoco.mjtGeom.mjGEOM_BOX
+        if grow:                                               # overview only: stretch the table to the cameras --
+            size0, pos0 = m.geom_size[tg].copy(), d.geom_xpos[tg].copy()        # the base side stays where it is
+            Rt = d.geom_xmat[tg].reshape(3, 3)
+            cams = [np.asarray(s_.d.cam_xpos[s_.cam], np.float64) for s_ in (sc, scB)]
+            xb = pos0[0] - size0[0]                                              # base-side edge (unchanged)
+            xf = max(pos0[0] + size0[0], max(c[0] for c in cams))
+            ylo = min(pos0[1] - size0[1], min(c[1] for c in cams))
+            yhi = max(pos0[1] + size0[1], max(c[1] for c in cams))
+            m.geom_size[tg][:2] = [(xf - xb) / 2, (yhi - ylo) / 2]
+            d.geom_xpos[tg][:2] = [(xf + xb) / 2, (yhi + ylo) / 2]
+            if "legs" not in vw:
+                top = float(pos0[2] + size0[2]); bot = float(pos0[2] - size0[2])
+                floors = [float(d.geom_xpos[i][2]) for i in range(m.ngeom) if m.geom_type[i] == mujoco.mjtGeom.mjGEOM_PLANE]
+                floor = min(floors) if floors and min(floors) < bot - 0.2 else bot - 0.72
+                vw["legs"] = [(c[0], c[1], floor, bot) for c in cams]            # one leg right under each camera
+        r.update_scene(d, camera=vw["cam"], scene_option=vw["opt_ov"])
+        if grow:                                               # restore before any physics or camera rendering
+            m.geom_size[tg] = size0; d.geom_xpos[tg] = pos0
+        scn = r.scene
+        def add(gtype, size, pos, mat, rgba):
+            if scn.ngeom >= scn.maxgeom:
+                return
+            mujoco.mjv_initGeom(scn.geoms[scn.ngeom], gtype, np.asarray(size, np.float64), np.asarray(pos, np.float64),
+                                np.asarray(mat, np.float64).flatten(), np.asarray(rgba, np.float32))
+            scn.ngeom += 1
+        body_c, lens_c = [0.18, 0.18, 0.2, 1.0], [0.05, 0.05, 0.07, 1.0]
+        for (s_, tag) in ((sc, [1.0, 0.8, 0.1, 1.0]), (scB, [0.1, 0.8, 1.0, 1.0])):   # a RealSense-like camera model
+            pos = np.asarray(s_.d.cam_xpos[s_.cam], np.float64); Rm = np.asarray(s_.d.cam_xmat[s_.cam], np.float64).reshape(3, 3)
+            add(mujoco.mjtGeom.mjGEOM_BOX, [0.045, 0.0125, 0.0125], pos, Rm, body_c)          # 90 x 25 x 25 mm body
+            for dx in (-0.028, 0.0, 0.028):                                                  # lenses on the front (-z)
+                add(mujoco.mjtGeom.mjGEOM_CYLINDER, [0.0065, 0.002, 0.0], pos + Rm @ np.array([dx, 0.0, -0.0125]), Rm, lens_c)
+            add(mujoco.mjtGeom.mjGEOM_BOX, [0.03, 0.004, 0.004], pos + Rm @ np.array([0.0, 0.0165, 0.0]), Rm, tag)  # colour tag
+            if not vw.get("printed"):
+                fwd = -Rm[:, 2]
+                print(f"    [views] camera {'A' if s_ is sc else 'B'} drawn at {np.round(pos, 3).tolist()} m, looking along "
+                      f"{np.round(fwd, 2).tolist()} (the camera the encoder uses)", flush=True)
+        vw["printed"] = True
+        if args.ov_table == "on":                              # legs under the cameras (the table itself: see below)
+            leg_c = [0.35, 0.35, 0.37, 1.0]
+            for (lx, ly, lb, lt) in vw.get("legs", []):
+                add(mujoco.mjtGeom.mjGEOM_BOX, [0.025, 0.025, (lt - lb) / 2], [lx, ly, (lt + lb) / 2], np.eye(3), leg_c)
+        out["overview"] = r.render().copy()
+        if not vw.get("png"):                                  # first frame as a still, to check the view quickly
+            from PIL import Image
+            root_ = args.video_dir or os.path.join(R, "validation_out"); os.makedirs(root_, exist_ok=True)
+            Image.fromarray(out["overview"]).save(os.path.join(root_, f"{args.robot}_overview_first.png"))
+            Image.fromarray(out["cameraA"]).save(os.path.join(root_, f"{args.robot}_cameraA_first.png"))
+            vw["png"] = True
+        for k_, im in out.items():
+            vw["frames"][k_].append(im)
+
+    def views_save(ep):
+        import imageio
+        from PIL import Image, ImageDraw
+        root = args.video_dir or os.path.join(R, "validation_out")
+        os.makedirs(root, exist_ok=True)
+        F_ = vw["frames"]
+        for k_, fr in (("overview", F_["overview"]),):                       # overview alone + the composite
+            p_ = os.path.join(root, f"{args.robot}_ep{ep}_{k_}.mp4")
+            imageio.mimsave(p_, fr, fps=CONTROL_HZ, quality=8); print(f"    [video] {p_}")
+        comp = []
+        for a_, b_, c_ in zip(F_["overview"], F_["cameraA"], F_["cameraB"]):
+            cv = Image.new("RGB", (1920, 720), (255, 255, 255))
+            cv.paste(Image.fromarray(a_), (0, 0))
+            cv.paste(Image.fromarray(b_).resize((640, 360), Image.BILINEAR), (1280, 0))
+            cv.paste(Image.fromarray(c_).resize((640, 360), Image.BILINEAR), (1280, 360))
+            dr = ImageDraw.Draw(cv)
+            for (x_, y_, t_, col) in ((8, 8, "overview", (255, 255, 255)), (1288, 8, "camera A", (255, 204, 26)),
+                                      (1288, 368, "camera B", (26, 204, 255))):
+                dr.rectangle([x_ - 4, y_ - 4, x_ + 8 * len(t_) + 4, y_ + 14], fill=(0, 0, 0)); dr.text((x_, y_), t_, fill=col)
+            comp.append(np.asarray(cv))
+        p_ = os.path.join(root, f"{args.robot}_ep{ep}_composite.mp4")
+        imageio.mimsave(p_, comp, fps=CONTROL_HZ, quality=8); print(f"    [video] {p_}")
+        for k_ in F_:
+            F_[k_] = []
+
+    def composite(step, grip_closed, place):
+        """left: third-person view (720x540); right: camera A over camera B (480x270 each)"""
+        from PIL import Image, ImageDraw
+        if r3[0] is None:
+            r3[0] = mujoco.Renderer(m, 540, 720)
+            cam3 = mujoco.MjvCamera(); cam3.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam3.lookat[:] = [0.45, 0.02, 0.12]; cam3.distance, cam3.azimuth, cam3.elevation = args.view
+            r3.append(cam3)
+        r3[0].update_scene(d, camera=r3[1]); left = Image.fromarray(r3[0].render())
+        right = Image.new("RGB", (480, 540))
+        for k, im in enumerate(last_imgs[0] or []):
+            right.paste(Image.fromarray(im).resize((480, 270), Image.BILINEAR), (0, 270 * k))
+        canvas = Image.new("RGB", (1200, 540)); canvas.paste(left, (0, 0)); canvas.paste(right, (720, 0))
+        dr = ImageDraw.Draw(canvas)
+        cp = 1000 * np.linalg.norm(d.xpos[obj][:2] - place[:2])
+        tl = f"  tilt {arm.tilt:+.0f} deg" if UR and getattr(arm, "tilt", 0.0) else ""
+        lines = [f"{'FR3' if not UR else args.robot}   step {step:4d}   gripper {'CLOSED' if grip_closed else 'open'}"
+                 f"   cube -> target {cp:5.1f} mm{tl}"]
+        for i, t_ in enumerate(lines):
+            dr.rectangle([4, 4 + 18 * i, 10 + 7 * len(t_), 21 + 18 * i], fill=(0, 0, 0)); dr.text((7, 6 + 18 * i), t_, fill=(255, 255, 255))
+        for k, nm in enumerate(("camera A", "camera B")):
+            dr.rectangle([724, 4 + 270 * k, 790, 19 + 270 * k], fill=(0, 0, 0)); dr.text((727, 5 + 270 * k), nm, fill=(255, 255, 0))
+        return np.asarray(canvas)
 
     def cube_err():
         """error of the cube position the core gets: px (uv cores) or 3D mm (xyz cores)"""
@@ -428,6 +736,9 @@ def main():
             if not ds_eps:
                 sample_targets(rng_t)            # keep the target sequence (start poses are exact only with --from_dataset)
             continue
+        if args.ep_seed:                                    # per-episode random streams: start pose sampler (numpy),
+            torch.manual_seed(1000003 * args.seed + ep)      # padding noise / IK restarts (torch) -> --only N
+            np.random.seed((1000003 * args.seed + ep) % 2 ** 32)   # reproduces episode N of the full run exactly
         q_from = None
         if ds_eps:
             Ed = ds_eps[ep % len(ds_eps)]
@@ -448,7 +759,22 @@ def main():
             m.geom_rgba[sc.robot_geoms] = sc.robot_rgba0
             m.cam_pos[sc.cam] = sc.cam_pos0; m.cam_quat[sc.cam] = sc.cam_quat0
         d.qpos[o_adr:o_adr + 3] = cube_np; d.qpos[o_adr + 3:o_adr + 7] = cq
-        if UR:
+        if UR and CONTROL == "generic":
+            # the FR3 start of this episode (same sampler / stream as the FR3 run) -> this arm, same TCP; branch from
+            # the FR3 start posture as the hint; collision-free with the table it knows
+            mujoco.mj_resetData(m_f, d_f); d_f.qpos[o_adr_f:o_adr_f + 3] = cube_np; mujoco.mj_forward(m_f, d_f)
+            q0f = np.asarray(sample_random_init(m_f, d_f, HOME_Q, fj_f, INIT_SAMPLE_FRACTION, N_COLLISION_CHECK_TRIES))
+            with torch.no_grad():
+                f0s = fk.forward(torch.tensor(q0f[None], dtype=torch.float32, device=DEV))[0].cpu()
+            hint0 = (GenericControl.posture_target(f0s[9:15], torch.full((2,), 0.003)) if args.start_hint else None)
+            q0 = gc.start(f0s[:3], f0s[3:9], torch.tensor(arm.seed, dtype=torch.float32), posture=hint0,
+                          gen=torch.Generator().manual_seed(args.seed * 1000 + ep))
+            if q0 is None:
+                print(f"  ep{ep:2d}: fail     no {args.robot} start pose for this FR3 start (counted as failure)", flush=True)
+                n_skip += 1
+                continue
+            q0 = q0.numpy().astype(np.float64)
+        elif UR:
             q0 = arm.start(cube_np, sample_random_init, HOME_Q, INIT_SAMPLE_FRACTION, N_COLLISION_CHECK_TRIES)
             if q0 is None:                     # the FR3 start has no elbow-up, table-clear twin pose: a failure
                 print(f"  ep{ep:2d}: fail     no {args.robot} start pose for this FR3 start (counted as failure)", flush=True)
@@ -473,6 +799,8 @@ def main():
             scB.m.geom_rgba[scB.robot_geoms] = m.geom_rgba[sc.robot_geoms]
             scB.tape.set_pose(scB.m, scB.d, place[0], place[1], pyaw)
             xyz_now["cube"] = xyz_now["tape"] = None
+            gate.update(acc=None, cand=None, n=0, off=None, closed=False)
+            tgate.update(acc=None, cand=None, n=0); tape_dev[0] = 0.0
         if UR:
             arm.set_grip(False)
         else:
@@ -483,8 +811,13 @@ def main():
 
         qt = torch.tensor(np.asarray(q0, np.float32)[None], device=DEV)
         z0 = zarm(qt)
-        ep_video[0] = ep < args.video
-        zh = [z0 + torch.randn_like(z0) * PADDING_NOISE_STD for _ in range(T - 1)] + [z0.clone()]
+        ep_video[0] = ep < args.video or (args.only is not None and args.video > 0)
+        figc[0], figc[1] = 0, ep
+        if TS:                                             # motion-free start: 1 mm position padding noise (as trained)
+            pn = lambda: torch.cat([torch.randn(3, device=DEV) * 0.001, torch.zeros(6, device=DEV)])
+            zh = [z0 + pn() for _ in range(T - 1)] + [z0.clone()]
+        else:
+            zh = [z0 + torch.randn_like(z0) * PADDING_NOISE_STD for _ in range(T - 1)] + [z0.clone()]
         f0 = finger_now()
         fh = [f0] * T
         last_uv[0] = None
@@ -519,10 +852,16 @@ def main():
                 o, l = core(hist, f_hist, cube_hist, tape_goal[None], torch.stack(th)[None] if use_tcp else None)
                 if core.last_anc is not None:
                     anc_store[0] = core.last_anc[0].detach()
-                return o[0], torch.sigmoid(l[0])
+                o_ = o[0]
+                if has_post:                               # posture head -> ensembled with the chunk: [kv(6), sigma(2)]
+                    kv_, lv_ = core.last_post
+                    o_ = torch.cat([o_, kv_[0], torch.exp(0.5 * lv_[0].clamp(-8, 8)) * REL_M], -1)
+                return o_, torch.sigmoid(l[0])
             out, p_c = runner(step, predict)
-            if UR:                                                 # the virtual FR3 reads the latent
-                f_goal = arm.read(out, qt)
+            if TS:                                                 # the core's output IS the TCP intent
+                f_goal = out.reshape(1, -1)[:, :9]
+            elif UR:                                               # the virtual FR3 reads the latent
+                f_goal = arm.read(out, qt)              # (CONTROL newarm only: generic needs TS)
             else:
                 q_goal = inverse_decode(out[None], qt, fk, emb, lo=lim[:, 0], hi=lim[:, 1])
                 f_goal = fk.forward(q_goal)                        # TCP intent + own IK (decoder "tcp")
@@ -534,7 +873,20 @@ def main():
             rot_t = f_goal[:, 3:9]
             if blend.on and XYZ:                                   # carrying: hold the wrist orientation of the grasp
                 rot_t = blend.rot(f_goal[0, 3:9], f_now[0, 3:9], grip_closed)[None]
-            if UR:
+            if CONTROL == "generic":
+                post = None
+                if has_post:
+                    o2 = out.reshape(1, -1)
+                    kv_, sg_ = o2[0, -8:-2], o2[0, -2:]
+                    if args.posture == "fixed":
+                        sg_ = torch.full_like(sg_, args.sigma_fixed)
+                    post = GenericControl.posture_target(kv_.cpu(), sg_.cpu())
+                q_goal = gc.solve(qt[0].cpu(), pos_t[0].cpu(), rot_t[0].cpu(), post,
+                                  dq_max=(torch.tensor(vst * args.gc_vlim, dtype=torch.float32)
+                                          if args.gc_vlim > 0 else None))[None].to(DEV)
+                gstats.append((gc.last["pos_mm"], gc.last["clear_mm"], gc.last["ms"]))
+            elif UR:
+                arm.ctx = {"closed": grip_closed, "alpha": blend.last_alpha}
                 q_goal = arm.ik(qt, pos_t, rot_t)
             else:
                 q_goal = torch.max(torch.min(tcp_ik(fk, qt, pos_t, rot_t), lim[:, 1]), lim[:, 0])
@@ -573,6 +925,9 @@ def main():
             elif grip_act is not None:
                 d.ctrl[grip_act] = GRIPPER_CLOSED if grip_closed else GRIPPER_OPEN
             trk.step(d, q_c, SUB)
+            with torch.no_grad():                              # tracking: actual TCP vs the core's target
+                track.append(float((tcp_fk(torch.tensor(d.qpos[qadr].astype(np.float32)[None], device=DEV))[0, :3]
+                                    - pos_t[0]).norm()))
             if viewer is not None:
                 if not viewer.is_running():
                     raise SystemExit("[viewer] window closed")
@@ -607,8 +962,13 @@ def main():
             zo, vis, rgb = see()
             ch.pop(0); ch.append(zo[0].clone())
             ev["cube_vis_min"] = min(ev["cube_vis_min"], float(vis[0]))
-            if ep < args.video:
-                frames.append(overlay(rgb, step, grip_closed, tape_uv0) if args.overlay else rgb.copy())
+            if ep_video[0]:
+                if args.video_layout == "views" and XYZ:
+                    views_frames(); frames.append(None)
+                elif args.video_layout == "composite" and XYZ:
+                    frames.append(composite(step, grip_closed, place))
+                else:
+                    frames.append(overlay(rgb, step, grip_closed, tape_uv0) if args.overlay else rgb.copy())
             if ev["t_open"] is not None and step >= ev["t_open"] + 45:
                 break
         trk.hold(d, int(0.5 * SIM_HZ))
@@ -629,6 +989,8 @@ def main():
             rest_ok = False                             # on the real robot a rolled cube ends the task
         ok = err < args.succ_mm and rest_ok and (args.succ_yaw_deg <= 0 or yerr < args.succ_yaw_deg)
         ev["ok20"] = err < 20 and rest_ok
+        ev["max_jump"] = float(getattr(arm, "max_jump", float("nan"))) if UR else float("nan")
+        ev["n_fb"] = int(getattr(arm, "n_fallback", 0)) if UR else 0
         ev["rest_ok"] = bool(rest_ok)
         res.append((lifted, err, ok, closes, ev))
         f = lambda v, u="": "  -  " if v is None else (f"{v:5.1f}{u}" if isinstance(v, float) else f"{v}{u}")
@@ -639,11 +1001,16 @@ def main():
               f"steps close/lift/open {f(ev['t_close'])}/{f(ev['t_lift'])}/{f(ev['t_open'])} | bump cube {ev['bump_cube']:5.1f} N "
               f"table {ev['bump_table']:5.1f} N{'  COLLISION STOP' if ev['collision'] else ''} | yaw err {ev['yaw_err']:4.1f} deg (start {f(ev['yaw0'])} grip-vs-cube {f(ev['grip_rel_close'])} close {f(ev['yaw_close'])} lift {f(ev['yaw_lift'])} open {f(ev['yaw_open'])}) | cube kp err "
               f"t0 {ev['kp_err'][0] if ev['kp_err'] else float('nan'):5.1f} med {np.median(ev['kp_err']) if ev['kp_err'] else float('nan'):5.1f} "
-              f"before close {f(ev['kp_close'])} px | tape kp err {ev['tape_kp']:5.1f} px",
+              f"before close {f(ev['kp_close'])} px | tape kp err {ev['tape_kp']:5.1f} px"
+              + (f" | tape max err {tape_dev[0]:5.1f} mm" if XYZ else "")
+              + (f" | largest joint step {ev['max_jump']:5.1f} deg" if np.isfinite(ev['max_jump']) else "")
+              + (f" | decoder fallbacks {ev['n_fb']}" if ev["n_fb"] else ""),
               flush=True)
-        if frames:
+        if frames and args.video_layout == "views" and XYZ:
+            views_save(ep)
+        elif frames:
             import imageio
-            p = os.path.join(args.video_dir or os.path.join(R, "validation_out"), f"{args.robot}_pp_vision_ep{ep}.mp4")
+            p = os.path.join(args.video_dir or os.path.join(R, "validation_out"), f"{args.robot}_pp_vision_ep{ep}{'_composite' if args.video_layout == 'composite' else ''}.mp4")
             os.makedirs(os.path.dirname(p), exist_ok=True)
             imageio.mimsave(p, frames, fps=CONTROL_HZ); print(f"    [video] {p}")
     gr = np.mean([r[0] for r in res]); s = np.mean([r[2] for r in res]); e = np.array([r[1] for r in res])
@@ -714,6 +1081,10 @@ def main():
           f"> 20 N in {100 * np.mean(bc > 20):.0f}% (median max {np.median(bc):.1f} N); table > 20 N in "
           f"{100 * np.mean(bt > 20):.0f}%" + (f"; reflex stops ({args.reflex:.0f} N) "
           f"{100 * np.mean([r[4]['collision'] for r in res]):.0f}%" if args.reflex > 0 else ""))
+    mj = np.array([r[4].get("max_jump", float("nan")) for r in res])
+    if np.isfinite(mj).any():
+        print(f"  posture continuity: largest joint change in one control step, median over episodes {np.nanmedian(mj):.1f} deg, "
+              f"> 20 deg in {100 * np.nanmean(mj > 20):.0f}% of episodes, > 60 deg in {100 * np.nanmean(mj > 60):.0f}%")
     th = [10, 15, 20, 30]
     print("  success vs placement threshold (cube on the table, released; yaw < "
           f"{args.succ_yaw_deg:.0f} deg / any yaw): " + "  ".join(
@@ -730,6 +1101,14 @@ def main():
     print(f"\n==> {args.robot + ' ZERO-SHOT' if UR else 'FR3'} pick-and-place VISION (MuJoCo), n={len(res)}: grasp {100 * gr:.0f}%  success@{args.succ_mm:.0f}mm "
           f"& yaw<{args.succ_yaw_deg:.0f}deg {100 * s:.0f}% ({ks}/{len(res)}, 95% CI {lo:.0f}-{hi:.0f}%)  [success@20mm, no yaw: {s20:.0f}%]  place error median "
           f"{np.median(e):.1f} mm, p90 {np.percentile(e, 90):.1f} mm")
+    if track:
+        tr = 1000 * np.array(track)
+        print(f"  tracking (actual TCP after the step vs the core's target): median {np.median(tr):.1f} mm, "
+              f"p90 {np.percentile(tr, 90):.1f}, p99 {np.percentile(tr, 99):.1f}   [control {CONTROL}]")
+    if gstats:
+        g_ = np.array(gstats)
+        print(f"  generic control: TCP residual median {np.median(g_[:, 0]):.2f} mm (p99 {np.percentile(g_[:, 0], 99):.1f}), "
+              f"min clearance {np.nanmin(g_[:, 1]):.0f} mm, {np.median(g_[:, 2]):.1f} ms/step")
     if UR:
         lo2, hi2 = wilson(ks, len(res) + n_skip)
         print(f"    {args.robot}: {n_skip} FR3 start poses had no elbow-up twin pose; counting them as failures: success "

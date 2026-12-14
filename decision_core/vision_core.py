@@ -26,6 +26,30 @@ it does not depend on what the gripper looks like (FR3 -> UR5e). Per frame:
 so 'how far the gripper is from the cube / place point in the image' is an input, not something the
 core has to work out from joint latents and pixels.
 
+SPACE (space="tcp"): the decision core works in TASK SPACE only -- no arm latent, no posture.
+    arm stream  = MLP([Fourier(xyz_norm(TCP position)), TCP rot6d]) + gripper embedding   (per history frame)
+    output      = (B, K, 9) TCP chunk [position (m), rot6d]: position = current TCP + REL_M * offset_k,
+                  rot6d = current rot6d + delta_k. Each arm's control layer (Stage 2b posture decoder) decides
+                  the posture; nothing FR3-specific reaches it.
+    posture head (posture_head=True, reserved for tasks that need a posture): per chunk step the shoulder->elbow
+                  and shoulder->wrist key vectors (6, units of REL_M) and one log-variance per key vector (2).
+                  Trained with a Gaussian NLL: where the demonstrations do not constrain the posture the variance
+                  grows and the control layer's posture weight 1/var -> 0 (minimal intervention); where they do,
+                  it is small. Result in self.last_post = (kv (B,K,6) metres, logvar (B,K,2)).
+
+OBJECT-SET core (objs=[...], e.g. ["cube", "tape"] or ["handle", "cube", "tape"]): every object gets its own
+history stream (shared embedding + an object-identity embedding), so the same code serves any task -- a new task
+is a new object list, not a new architecture.
+    memory = arm stream + one stream per object (+ TCP stream with the TCP->object vectors of ALL objects)
+    goal   = [every object now, TCP now, finger]
+    object token = xyz_tokens(position, visibility) [+ n_extra task features, e.g. cube yaw (cos 4psi, sin 4psi, ok)]
+OBJECT-RELATIVE ANCHOR (anchor=True with objs): per chunk step k
+    offsets  (B, K, N, 3)  TCP_{t+k} - object_i, units of REL_M, for every object
+    logits   (B, K, N+1)   which object the gripper is working on (the one of its NEXT close / open event); N = none
+The deployment target is  obs[j] + REL_M * offset[k, j]  with j = argmax -- no task rule (which object for an
+open / closed gripper) anywhere; see anchor_blend.py. split_anc() unpacks self.last_anc.
+The old call core(z, f, cube_hist (B,T,tok), tape_goal (B,tok), tcp) still works for objs == [cube, tape].
+
 init_from_chunk(): copies the history blocks, chunk decoder, z_head and gripper embedding from a
 trained chunk checkpoint (only if wanted -- a core that starts from the fixed-target pp2s prior
 may keep ignoring the objects).
@@ -56,6 +80,13 @@ def xyz_denorm(x):
 def xyz_norm(p):
     p = torch.as_tensor(p, dtype=torch.float32)
     return (p - torch.tensor(XYZ_C, device=p.device)) / torch.tensor(XYZ_S, device=p.device)
+
+
+def arm_tcp_features(f9, n_freq=6):
+    """TCP history [position (m), rot6d] (..., 9) -> arm-stream features (..., kp_dim(n_freq, 3) + 6)"""
+    p = xyz_norm(f9[..., :3])
+    return torch.cat([coord_features(p, torch.ones(p.shape[:-1], device=p.device, dtype=p.dtype), n_freq),
+                      f9[..., 3:9]], -1)
 
 
 def coord_features(x, vis, n_freq=6):
@@ -175,8 +206,17 @@ class DecisionCoreVision(nn.Module):
 
     def __init__(self, z_dim=64, n_freq=6, use_z=True, t_history=T_HISTORY, n_layers=N_LAYERS, n_heads=N_HEADS,
                  dropout=0.1, chunk=10, dec_layers=2, causal=False, residual=False, use_tcp=False,
-                 d_model=D_MODEL, head="mse", flow_steps=10, coord="uv", anchor=False):
+                 d_model=D_MODEL, head="mse", flow_steps=10, coord="uv", anchor=False, space="latent",
+                 posture_head=False, objs=None, n_extra=0):
         super().__init__()
+        self.objs = list(objs) if objs else None      # object-set core (None = the original cube / tape core)
+        self.N = len(self.objs) if self.objs else 0
+        self.n_extra = int(n_extra) if self.N else 0
+        self.space = space
+        if space == "tcp" and coord != "xyz":
+            raise ValueError("space tcp: needs coord xyz")
+        self.posture_head = posture_head and space == "tcp"
+        self.last_post = None
         self.coord = coord
         self.cdim = 3 if coord == "xyz" else 2
         self.register_buffer("rel_gain", torch.tensor(XYZ_S) / REL_M if coord == "xyz"
@@ -194,15 +234,24 @@ class DecisionCoreVision(nn.Module):
         if head == "flow" and residual:
             raise ValueError("flow head: residual output is not supported")
         self.kp = kp_dim(n_freq, self.cdim)
-        self.z_dim = z_dim if use_z else 0
-        self.n_freq, self.use_z, self.chunk = n_freq, use_z, chunk
-        self.tok_dim = self.kp + self.z_dim
-        self.encoder = VisionHistoryEncoder(D, n_layers, n_heads, t_history, 3 if use_tcp else 2, dropout, causal)
+        if self.N and coord != "xyz":
+            raise ValueError("objs: needs coord xyz")
+        self.z_dim = z_dim if use_z and not self.N else 0
+        self.n_freq, self.use_z, self.chunk = n_freq, use_z and not self.N, chunk
+        self.tok_dim = self.kp + self.z_dim + self.n_extra
+        n_obj_streams = self.N if self.N else 1          # original: one cube stream (the tape is only in the goal)
+        n_goal_obj = self.N if self.N else 2
+        self.encoder = VisionHistoryEncoder(D, n_layers, n_heads, t_history, 1 + n_obj_streams + int(use_tcp),
+                                            dropout, causal)
         if use_tcp:
-            self.tcp_mlp = nn.Sequential(nn.Linear(self.kp + 2 * self.cdim, D), nn.GELU(), nn.Linear(D, D))
+            self.tcp_mlp = nn.Sequential(nn.Linear(self.kp + n_goal_obj * self.cdim, D), nn.GELU(), nn.Linear(D, D))
         self.grip_embed = nn.Sequential(nn.Linear(1, 64), nn.GELU(), nn.Linear(64, D))
         self.obj = ObjEmbed(self.kp, self.z_dim, D)
-        self.goal_dim = (3 if use_tcp else 2) * D + 1
+        if self.N:
+            self.obj_id = nn.Parameter(torch.randn(self.N, D) * 0.02)
+            if self.n_extra:
+                self.extra_mlp = nn.Sequential(nn.Linear(self.n_extra, D), nn.GELU(), nn.Linear(D, D))
+        self.goal_dim = (n_goal_obj + int(use_tcp)) * D + 1
         self.query_proj = nn.Sequential(nn.Linear(self.goal_dim, D), nn.GELU(), nn.Linear(D, D))
         self.chunk_pos = nn.Parameter(torch.randn(1, chunk, D) * 0.02)
         self.decoder = nn.ModuleList([
@@ -211,18 +260,27 @@ class DecisionCoreVision(nn.Module):
         self.out_ln = nn.LayerNorm(D)
         self.z_head = nn.Linear(D, LATENT)
         self.arm_in = nn.Identity() if D == LATENT else nn.Linear(LATENT, D)
+        if space == "tcp":                         # task-space arm stream and TCP head (the latent ones stay unused)
+            self.arm_in = nn.Sequential(nn.Linear(kp_dim(n_freq, 3) + 6, D), nn.GELU(), nn.Linear(D, D))
+            self.tcp_head = nn.Linear(D, 9)
+            nn.init.zeros_(self.tcp_head.weight); nn.init.zeros_(self.tcp_head.bias)   # start = stay where you are
+            if self.posture_head:
+                self.post_head = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, 8))
         self.grip_head = nn.Sequential(nn.Linear(D + self.goal_dim, D), nn.GELU(), nn.Linear(D, 1))
         if self.anchor:
-            self.anc_head = nn.Sequential(nn.Linear(D + self.goal_dim, D), nn.GELU(), nn.Linear(D, 6))
-        if head == "flow":
-            self.x_in = nn.Linear(LATENT, D)
+            n_out = 4 * self.N + 1 if self.N else 6      # object set: N offsets + N+1 selection logits
+            self.anc_head = nn.Sequential(nn.Linear(D + self.goal_dim, D), nn.GELU(), nn.Linear(D, n_out))
+        if head == "flow":                         # space tcp: flow on the 9-d TCP offsets [dp / REL_M, d rot6d] per step
+            OD = 9 if space == "tcp" else LATENT
+            self.x_in = nn.Linear(OD, D)
             self.t_mlp = nn.Sequential(nn.Linear(D, D), nn.GELU(), nn.Linear(D, D))
-            self.register_buffer("z_mu", torch.zeros(LATENT))
-            self.register_buffer("z_sd", torch.ones(LATENT))
+            self.register_buffer("z_mu", torch.zeros(OD))
+            self.register_buffer("z_sd", torch.ones(OD))
 
     # ------------------------------------------------------------------ pieces
     def encode(self, z_hist, finger_hist, cube_hist, tape_goal, tcp_hist=None):
-        arm = self.arm_in(z_hist) + self.grip_embed((finger_hist * FINGER_SCALE).unsqueeze(-1))
+        a = arm_tcp_features(z_hist, self.n_freq) if self.space == "tcp" else z_hist
+        arm = self.arm_in(a) + self.grip_embed((finger_hist * FINGER_SCALE).unsqueeze(-1))
         cube = self.obj(cube_hist)
         streams, extra = [arm, cube], []
         if self.use_tcp:
@@ -235,6 +293,40 @@ class DecisionCoreVision(nn.Module):
         goal = torch.cat([self.obj(tape_goal), cube[:, -1]] + extra +
                          [(finger_hist[:, -1] * FINGER_SCALE).unsqueeze(-1)], -1)
         return mem, goal
+
+    def as_obj_hist(self, cube_hist, tape_goal):
+        """object-set core: (B, T, N, tok) as is; the original call (cube_hist (B, T, tok), tape_goal (B, tok)) for
+        objs == [cube, tape] is stacked (tape repeated over the history). Missing extra features -> zeros."""
+        if cube_hist.dim() == 3:
+            if self.objs != ["cube", "tape"]:
+                raise ValueError(f"core objects {self.objs}: pass obj_hist (B, T, N, tok)")
+            cube_hist = torch.stack([cube_hist, tape_goal[:, None].expand_as(cube_hist)], 2)
+        if cube_hist.shape[-1] < self.tok_dim:
+            pad = cube_hist.new_zeros(*cube_hist.shape[:-1], self.tok_dim - cube_hist.shape[-1])
+            cube_hist = torch.cat([cube_hist, pad], -1)
+        return cube_hist
+
+    def encode_objs(self, z_hist, finger_hist, obj_hist, tcp_hist=None):
+        a = arm_tcp_features(z_hist, self.n_freq) if self.space == "tcp" else z_hist
+        arm = self.arm_in(a) + self.grip_embed((finger_hist * FINGER_SCALE).unsqueeze(-1))
+        e = self.obj(obj_hist[..., :self.kp]) + self.obj_id                    # (B, T, N, D)
+        if self.n_extra:
+            e = e + self.extra_mlp(obj_hist[..., self.kp:self.kp + self.n_extra])
+        streams, extra = [arm] + [e[:, :, i] for i in range(self.N)], []
+        if self.use_tcp:
+            c = self.cdim
+            rel = ((obj_hist[..., :c] - tcp_hist[:, :, None, :c]) * self.rel_gain).flatten(2)   # (B, T, N*c)
+            tcp = self.tcp_mlp(torch.cat([tcp_hist, rel], -1))
+            streams.append(tcp); extra = [tcp[:, -1]]
+        mem = self.encoder(streams)
+        goal = torch.cat([e[:, -1, i] for i in range(self.N)] + extra +
+                         [(finger_hist[:, -1] * FINGER_SCALE).unsqueeze(-1)], -1)
+        return mem, goal
+
+    def split_anc(self, anc):
+        """object-set anchor output (..., K, 4N+1) -> offsets (..., K, N, 3) [REL_M], selection logits (..., K, N+1)"""
+        N = self.N
+        return anc[..., :3 * N].reshape(*anc.shape[:-1], N, 3), anc[..., 3 * N:]
 
     def decode(self, q, mem):
         h = q
@@ -249,7 +341,17 @@ class DecisionCoreVision(nn.Module):
     def velocity(self, base, mem, x, t):
         """base (B,K,D) noise-free queries, x (B,K,128) normalized sample, t (B,) -> v (B,K,128)"""
         te = self.t_mlp(time_embedding(t, self.d))
-        return self.z_head(self.decode(base + self.x_in(x) + te[:, None], mem))
+        head = self.tcp_head if self.space == "tcp" else self.z_head
+        return head(self.decode(base + self.x_in(x) + te[:, None], mem))
+
+    @staticmethod
+    def tcp_offsets(f, now):
+        """TCP chunk f (B,K,9) relative to the current TCP now (B,9) -> [dp / REL_M, d rot6d] (B,K,9)"""
+        return torch.cat([(f[..., :3] - now[:, None, :3]) / REL_M, f[..., 3:9] - now[:, None, 3:9]], -1)
+
+    @staticmethod
+    def tcp_from_offsets(o, now):
+        return torch.cat([now[:, None, :3] + REL_M * o[..., :3], now[:, None, 3:9] + o[..., 3:9]], -1)
 
     def normalize(self, z):
         return (z - self.z_mu) / self.z_sd
@@ -264,13 +366,32 @@ class DecisionCoreVision(nn.Module):
         (oldest -> newest), tape_goal (B,tok_dim) -> z_hat (B,K,128), gripper logits (B,K).
         flow head: with x_t / t given -> (velocity, gripper logits) for training; otherwise a SAMPLE
         (noise: initial x, default N(0, I); steps: Euler steps, default flow_steps)."""
-        mem, goal = self.encode(z_hist, finger_hist, cube_hist, tape_goal, tcp_hist)
+        if self.N:
+            mem, goal = self.encode_objs(z_hist, finger_hist, self.as_obj_hist(cube_hist, tape_goal), tcp_hist)
+        else:
+            mem, goal = self.encode(z_hist, finger_hist, cube_hist, tape_goal, tcp_hist)
         base = self.query_proj(goal).unsqueeze(1) + self.chunk_pos
         h0 = self.decode(base, mem)
         logit = self.grip(h0, goal)
         if self.anchor:
             g = goal.unsqueeze(1).expand(-1, self.chunk, -1)
             self.last_anc = self.anc_head(torch.cat([h0, g], -1))
+        if self.space == "tcp":                                       # z_hist = TCP history (B, T, 9)
+            now = z_hist[:, -1]
+            if self.posture_head:
+                po = self.post_head(h0)
+                self.last_post = (po[..., :6] * REL_M, po[..., 6:8])
+            if self.head != "flow":
+                return self.tcp_from_offsets(self.tcp_head(h0), now), logit
+            if x_t is not None:                                       # training: velocity of the normalized offsets
+                return self.velocity(base, mem, x_t, t), logit
+            B = z_hist.shape[0]
+            x = torch.randn(B, self.chunk, 9, device=z_hist.device) if noise is None else noise
+            n = steps or self.flow_steps
+            for i in range(n):
+                tt = torch.full((B,), i / n, device=z_hist.device)
+                x = x + self.velocity(base, mem, x, tt) / n
+            return self.tcp_from_offsets(self.denormalize(x), now), logit
         if self.head != "flow":
             z = self.z_head(h0)
             if self.residual:
@@ -308,6 +429,8 @@ def load_vision_core(path, device="cpu"):
                            residual=c.get("residual", False), use_tcp=c.get("use_tcp", False),
                            d_model=c.get("d_model", D_MODEL), head=c.get("head", "mse"),
                            flow_steps=c.get("flow_steps", 10), coord=c.get("coord", "uv"),
-                           anchor=c.get("anchor", False)).to(device)
+                           anchor=c.get("anchor", False), space=c.get("space", "latent"),
+                           posture_head=c.get("posture_head", False), objs=c.get("objs"),
+                           n_extra=c.get("n_extra", 0)).to(device)
     m.load_state_dict(ck["state_dict"]); m.eval()
     return m, c

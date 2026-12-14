@@ -31,6 +31,7 @@ ur5e_menagerie:
   arm_dof: 6
   key_links: {shoulder: upper_arm_link, elbow: forearm_link, wrist: wrist_1_link, ee: tcp}
   ee_rotation: [[0.70710678, 0.70710678, 0], [-0.70710678, 0.70710678, 0], [0, 0, 1]]
+  ik_seed: [0, -1.5708, 1.5708, -1.5708, -1.5708, 0]
   swivel_links: {shoulder: shoulder_link, elbow: forearm_link, wrist: wrist_1_link}
 
 kuka_iiwa14:
@@ -44,7 +45,7 @@ kuka_iiwa14:
   tau_max: [320, 320, 176, 176, 110, 40, 40]                     # iiwa14 data sheet [Nm]
   ik_seed: [0.0, 0.785398, 0.0, -1.5708, 0.0, 0.0, 0.0]          # iiwa14.xml keyframe "home"
   branch_joints: [3, 5]                                          # joint4 (elbow) and joint6 (wrist) keep their sign
-  
+
 # --- 模板:5轴机器人 (如 SO-100),待确认 DoF ---
 # so100:
 #   urdf: urdfs/so100/so100.urdf
@@ -59,3 +60,24 @@ kuka_iiwa14:
 #     - [1.0, 0.0, 0.0]
 #     - [0.0, 1.0, 0.0]
 #     - [0.0, 0.0, 1.0]
+
+kinova_gen3:
+  mjcf: "{menagerie}/kinova_gen3/gen3.xml"
+  gripper: {mjcf: "{menagerie}/robotiq_2f85/2f85.xml", attach_site: pinch_site, tcp_site: pinch}
+  arm_dof: 7
+  key_links: {shoulder: half_arm_1_link, elbow: forearm_link, wrist: spherical_wrist_2_link, ee: tcp}
+  swivel_links: {shoulder: half_arm_1_link, elbow: forearm_link, wrist: spherical_wrist_2_link}
+  ee_rotation: [[0.70710678, 0.70710678, 0], [-0.70710678, 0.70710678, 0], [0, 0, 1]]   # calib_ee_rotation.py
+  vel_limits: [1.396, 1.396, 1.396, 1.396, 1.222, 1.222, 1.222]   # Gen3 spec (80 / 70 deg/s)
+  tau_max: [39, 39, 39, 39, 9, 9, 9]                               # Gen3 spec [Nm]
+  ik_seed: [0, 0.26179939, 3.14159265, -2.26892803, 0, 0.95993109, 1.57079633]   # gen3.xml keyframe "home"
+  branch_joints: [3, 5]                                            # joint_4 (elbow), joint_6 (wrist)
+
+ur5e_2f140:
+  mjcf: "{menagerie}/universal_robots_ur5e/ur5e.xml"
+  gripper: {mjcf: "{menagerie}/robotiq_2f140/2f140.xml", attach_site: attachment_site, tcp_site: pinch, finger_bodies: [left_inner_finger_pad, right_inner_finger_pad]}
+  arm_dof: 6
+  key_links: {shoulder: upper_arm_link, elbow: forearm_link, wrist: wrist_1_link, ee: tcp}
+  ee_rotation: [[0.70710678, 0.70710678, 0], [-0.70710678, 0.70710678, 0], [0, 0, 1]]   # calib_ee_rotation.py
+  ik_seed: [0, -1.5708, 1.5708, -1.5708, -1.5708, 0]
+  swivel_links: {shoulder: shoulder_link, elbow: forearm_link, wrist: wrist_1_link}

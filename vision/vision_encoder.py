@@ -41,8 +41,9 @@ class ObjectEncoder(nn.Module):
     STRIDE = 8
 
     def __init__(self, n_obj=2, norm="gn", pretrained=True, feat=128, backbone="resnet18",
-                 dino_hw=(224, 392), dino_repo="facebookresearch/dinov2"):
+                 dino_hw=(224, 392), dino_repo="facebookresearch/dinov2", yaw_head=False):
         super().__init__()
+        self.yaw_head = yaw_head
         self.backbone = backbone
         self.dino_hw = tuple(dino_hw)
 
@@ -77,6 +78,9 @@ class ObjectEncoder(nn.Module):
         self.hm = nn.Conv2d(feat, n_obj, 1)
         self.log_beta = nn.Parameter(torch.zeros(n_obj))   # softmax sharpness, learned
         self.vis = nn.Sequential(nn.Linear(feat + g_dim, 128), nn.ReLU(inplace=True), nn.Linear(128, 1))
+        if yaw_head:    # object yaw in the WORLD as (cos 4psi, sin 4psi) (a cube is 90-deg symmetric), from the features
+            # under the object's heatmap + the whole image (the camera's view of the table fixes the world frame)
+            self.yaw = nn.Sequential(nn.Linear(feat + g_dim, 128), nn.ReLU(inplace=True), nn.Linear(128, 2))
         self.n_obj = n_obj
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1))
@@ -118,7 +122,10 @@ class ObjectEncoder(nn.Module):
         pooled = prob @ f.flatten(2).transpose(1, 2)                          # (B, K, feat)
         glob = c3.mean((2, 3)).unsqueeze(1).expand(-1, K, -1)
         vis_logit = self.vis(torch.cat([pooled, glob], -1)).squeeze(-1)       # (B, K)
-        return {"logits": logits, "prob": prob.view(B, K, h, w), "uv": uv, "vis_logit": vis_logit}
+        out = {"logits": logits, "prob": prob.view(B, K, h, w), "uv": uv, "vis_logit": vis_logit}
+        if self.yaw_head:
+            out["yaw"] = F.normalize(self.yaw(torch.cat([pooled, glob], -1)), dim=-1)   # (B, K, 2) unit
+        return out
 
 
 def heatmap_target(uv, h, w, stride, sigma_cells=1.5):
@@ -129,6 +136,11 @@ def heatmap_target(uv, h, w, stride, sigma_cells=1.5):
     d2 = (gx[None, None] - uv[..., 0, None, None]) ** 2 + (gy[None, None] - uv[..., 1, None, None]) ** 2
     t = torch.exp(-d2 / (2 * (sigma_cells * stride) ** 2))
     return t / t.flatten(2).sum(-1).clamp_min(1e-12)[..., None, None]
+
+
+def yaw_from_vec(v):
+    """(..., 2) unit (cos 4psi, sin 4psi) -> psi in (-45, 45] deg (radians)"""
+    return torch.atan2(v[..., 1], v[..., 0]) / 4 if torch.is_tensor(v) else np.arctan2(v[..., 1], v[..., 0]) / 4
 
 
 def uv_to_world(uv, K, cam_pos, cam_xmat, z_plane):

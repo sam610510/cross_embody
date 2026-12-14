@@ -1,0 +1,277 @@
+"""
+Builds the FR3 + Franka Hand + D435i + table + object scene entirely in
+Python via mujoco.MjSpec, instead of hand-writing a merged MJCF file.
+
+Why MjSpec.attach() instead of <include>/<attach> in raw XML:
+  - fr3.xml ends at a bare <site name="attachment_site"/> with no gripper;
+    the hand has to be composed onto it.
+  - hand.xml and d435i.xml are each a full standalone <mujoco> document
+    (their own <asset>, <default>, <worldbody> root) -- XML <include> can't
+    drop a whole such document inside a <body> in a different file, but
+    MjSpec.attach() is the officially supported way to compose exactly
+    this (arm + gripper + sensor) from separate menagerie models.
+  - Verified against this environment's installed mujoco: attach() returns
+    an MjsFrame; joints/actuators/tendons from the attached model are
+    automatically renamed with the given prefix (checked: hand.xml's
+    "actuator8" -> "hand_actuator8", "finger_joint1" -> "hand_finger_joint1").
+
+Run this file directly to write out the assembled scene as XML (for
+inspection / version control) to OUT_XML_PATH. generate_fr3_expert_data.py
+imports build_model() directly instead of loading that XML back in, so the
+XML file is a debug artifact, not the source of truth.
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import mujoco
+
+from camera_mount import (camera_world_pos, fixed_tilt_yaw_quat, LOOK_AT, D435_FOVY_DEG,
+                           CAM_TILT_DEG, CAM_YAW_DEG,
+                           TABLE_LENGTH, TABLE_WIDTH, ROBOT_EDGE_X)
+
+# ============================== CONFIG ====================================
+
+# EDIT ME: your mujoco_menagerie clone location.
+MENAGERIE_DIR = os.path.expanduser("~/cross_embody/mujoco_menagerie")
+FR3_XML = f"{MENAGERIE_DIR}/franka_fr3/fr3.xml"
+HAND_XML = f"{MENAGERIE_DIR}/franka_emika_panda/hand.xml"
+D435I_XML = f"{MENAGERIE_DIR}/realsense_d435i/d435i.xml"
+
+OUT_XML_PATH = Path(os.path.expanduser(
+    "~/cross_embody/fr3_pick_gen/assets/fr3_pick_scene.xml"))
+
+# ------------------------------------------------------------------ REAL LAB (REAL_SCENE=1)
+# The UR5e lab as calibrated on 2026-11-24 (frame W = this scene's world: robot base at the origin, work area along
+# +x, table top z = 0; the real pendant base frame is W rotated by -90 deg about z, i.e. q1_sim = q1_real + 90 deg).
+#   table : 60 x 60 cm, a diamond in W (rotated 45 deg), centre (0.280, 0.001); the robot stands on its own stand
+#   camA / camB : the two PW310P webcams, pose and fovy from the PnP / intrinsic calibration (1280x720, roll < 1 deg)
+# Everything else (cube, tape, lights, floor) is as in the FR3 scene. REAL_SCENE=0 (default) = the old scene, unchanged.
+REAL = os.environ.get("REAL_SCENE", "0") == "1"
+REAL_TABLE_CENTER = np.array([0.280, 0.001])
+REAL_TABLE_SIDE = 0.60
+REAL_TABLE_YAW_DEG = 45.0
+REAL_CAMS = {                    # name: position, look-at point on the table, vertical fov [deg]
+    "camA": ([0.2948, 0.4114, 0.5103], [0.2854, -0.0799, 0.0], 40.63),
+    "camB": ([0.2794, -0.4487, 0.5507], [0.2839, 0.1215, 0.0], 39.42),
+}
+REAL_USABLE_XY = (0.30, 0.48, -0.16, 0.16)   # on the table with a 4 cm margin, both cameras see it, brain range
+
+
+def on_table(x, y, margin=0.04):
+    """True if (x, y) is at least `margin` [m] inside the table edge (real diamond table, or the old rectangle)."""
+    if REAL:
+        c, s = np.cos(np.radians(REAL_TABLE_YAW_DEG)), np.sin(np.radians(REAL_TABLE_YAW_DEG))
+        dx, dy = x - REAL_TABLE_CENTER[0], y - REAL_TABLE_CENTER[1]
+        u, v = c * dx + s * dy, -s * dx + c * dy            # table frame
+        return max(abs(u), abs(v)) <= REAL_TABLE_SIDE / 2 - margin
+    return (_table_x_min + margin <= x <= _table_x_max - margin) and abs(y) <= TABLE_WIDTH / 2 - margin
+
+# Real Franka Hand: hand frame -> fingertip contact point is ~0.1034m along
+# local +Z (standard Franka TCP offset). Only used for the tcp_site below.
+TCP_OFFSET = 0.1034
+
+# Table: derived from camera_mount.py's TABLE_LENGTH/TABLE_WIDTH/ROBOT_EDGE_X
+# so the two files can't disagree about where the table actually is. The
+# robot base (at X=ROBOT_EDGE_X, Y=0, Z=0) must sit INSIDE the table
+# footprint, not at its lip, so the table extends ROBOT_BASE_MARGIN behind
+# the robot's mounting edge as well as forward across TABLE_LENGTH.
+ROBOT_BASE_MARGIN = 0.10       # m, table clearance behind the robot base
+TABLE_TOP_Z = 0.0
+TABLE_THICKNESS = 0.75          # m, how far the table body extends below Z=0
+
+_table_x_min = ROBOT_EDGE_X - ROBOT_BASE_MARGIN
+_table_x_max = ROBOT_EDGE_X + TABLE_LENGTH
+TABLE_HALF_SIZE = np.array([(_table_x_max - _table_x_min) / 2,
+                            TABLE_WIDTH / 2,
+                            TABLE_THICKNESS / 2])
+TABLE_POS = np.array([(_table_x_max + _table_x_min) / 2, 0.0,
+                       TABLE_TOP_Z - TABLE_HALF_SIZE[2]])
+FLOOR_Z = TABLE_POS[2] - TABLE_HALF_SIZE[2]  # m, floor level = table's bottom (legs stand here)
+
+# Fixed object: 5cm cube resting on the table surface, centered under the
+# camera's look-at point (matches the Milestone-1 pick target).
+OBJECT_HALF_SIZE = 0.025
+OBJECT_POS = np.array([LOOK_AT[0], LOOK_AT[1], TABLE_TOP_Z + OBJECT_HALF_SIZE])
+if REAL:
+    OBJECT_POS = np.array([0.39, 0.0, TABLE_TOP_Z + OBJECT_HALF_SIZE])
+OBJECT_RGBA = [0.1, 0.8, 0.1, 1.0]
+OBJECT_MASS = 0.05
+
+# ============================================================================
+
+
+def build_spec() -> mujoco.MjSpec:
+    fr3 = mujoco.MjSpec.from_file(FR3_XML)
+    hand = mujoco.MjSpec.from_file(HAND_XML)
+    d435i = mujoco.MjSpec.from_file(D435I_XML)
+    for light in d435i.lights:
+        light.active = 0  # d435i.xml ships its own preview light -- disable it,
+                           # or it becomes a second, uncontrolled light source
+                           # once attached (this was causing the double-shadow).
+
+    wb = fr3.worldbody
+
+    # --- attach gripper at the arm's attachment_site (no IK, just a rigid weld) ---
+    site = fr3.site("attachment_site")
+    fr3.attach(hand, prefix="hand_", site=site)
+
+    # TCP (tool-center-point) site at the fingertip midpoint, used only by
+    # solve_fixed_poses.py's one-time offline IK -- never referenced by the
+    # actual data-generation loop, which stays pure joint-space playback.
+    hand_body = fr3.body("hand_hand")
+    hand_body.add_site(name="tcp_site", pos=[0, 0, TCP_OFFSET])
+
+    # --- optional finger-pad contact model, chosen by the environment variable FR3_PAD ---
+    #   default : menagerie hand.xml as is (friction 1, soft default contact, no priority)
+    #   robotiq : the SAME pad contact as the Robotiq 2F-85 of the UR5e (friction 0.7, solref 0.004,
+    #             solimp 0.95/0.99, priority 1) -> both grippers differ only in geometry and force
+    #   high    : robotiq stiffness + friction 1.5 and torsional friction 0.02 (condim 4)
+    pad = os.environ.get("FR3_PAD", "default")
+    if pad != "default":
+        n_pad = 0
+        for bn in ("hand_left_finger", "hand_right_finger"):
+            for g in fr3.body(bn).find_all(mujoco.mjtObj.mjOBJ_GEOM):
+                if g.type != mujoco.mjtGeom.mjGEOM_BOX:          # the 5 fingertip pad boxes per finger
+                    continue
+                g.priority = 1
+                g.solref = [0.004, 1.0]
+                g.solimp = [0.95, 0.99, 0.001, 0.5, 2.0]
+                if pad == "robotiq":
+                    g.friction = [0.7, 0.005, 0.0001]
+                elif pad == "high":
+                    g.friction = [1.5, 0.02, 0.0001]
+                    g.condim = 4
+                else:
+                    raise SystemExit(f"FR3_PAD={pad}: use default / robotiq / high")
+                n_pad += 1
+        print(f"[build_scene] FR3_PAD={pad}: {n_pad} finger pad geoms changed")
+
+    # --- static D435i visual mesh + camera sensor, both at the computed mount pose ---
+    cam_pos = camera_world_pos()
+    # Explicit tilt/yaw (not look-at): honors CAM_TILT_DEG exactly as set,
+    # rather than deriving whatever angle the table geometry happens to imply.
+    cam_quat = fixed_tilt_yaw_quat(CAM_TILT_DEG, CAM_YAW_DEG)
+    if not REAL:                 # real lab: no D435i on a mount (the 'd435' camera stays, unused)
+        cam_frame = wb.add_frame(pos=cam_pos.tolist(), quat=cam_quat.tolist())
+        fr3.attach(d435i, prefix="cam_", frame=cam_frame)
+    wb.add_camera(name="d435", pos=cam_pos.tolist(), quat=cam_quat.tolist(),
+                   fovy=D435_FOVY_DEG)
+
+    # --- table (static, wood-look, matte finish) ---
+    wood_mat = fr3.add_material(
+        name="wood_table", rgba=[0.65, 0.50, 0.32, 1.0],
+        specular=0.1, shininess=0.1, reflectance=0.02,
+    )
+    if REAL:
+        _add_real_lab(fr3, wb)
+    else:
+        table = wb.add_body(name="table", pos=TABLE_POS.tolist())
+        table.add_geom(name="table_top", type=mujoco.mjtGeom.mjGEOM_BOX,
+                        size=TABLE_HALF_SIZE.tolist(), material="wood_table")
+
+    # --- floor: cream/beige ceramic tile (checker pattern, matte) ---
+    floor_tex = fr3.add_texture(
+        name="floor_tile", type=mujoco.mjtTexture.mjTEXTURE_2D,
+        builtin=mujoco.mjtBuiltin.mjBUILTIN_CHECKER,
+        rgb1=[0.93, 0.88, 0.78], rgb2=[0.85, 0.79, 0.66],
+        mark=mujoco.mjtMark.mjMARK_EDGE, markrgb=[0.6, 0.55, 0.45],
+        width=300, height=300,
+    )
+    floor_mat = fr3.add_material(
+        name="floor_tile_mat", textures=["", "floor_tile"],
+        texuniform=True, texrepeat=[8, 8], reflectance=0.03,
+    )
+    wb.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE,
+                pos=[TABLE_POS[0], 0.0, FLOOR_Z], size=[3.0, 3.0, 0.02],
+                material="floor_tile_mat")
+
+    # --- object (free body, the pick target) ---
+    obj = wb.add_body(name="object", pos=OBJECT_POS.tolist())
+    obj.add_freejoint(name="object_freejoint")
+    obj.add_geom(name="object_geom", type=mujoco.mjtGeom.mjGEOM_BOX,
+                 size=[OBJECT_HALF_SIZE] * 3, rgba=OBJECT_RGBA, mass=OBJECT_MASS, condim=4)
+
+    # --- lighting (randomized per-episode by domain_rand.py) ---
+    # MuJoCo's default headlight is on unless disabled -- combined with the
+    # key_light below that's TWO light sources (hence two shadows). Turn it
+    # off so only our own controllable light remains.
+    fr3.visual.headlight.active = 0
+    wb.add_light(name="key_light", pos=[0.5, 0.0, 2.0], dir=[0, 0, -1],
+                 type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL)
+
+    return fr3
+
+
+def _look_at_quat(pos, target):
+    """MuJoCo camera: looks along its -z axis, +y is image-up, no roll."""
+    pos, target = np.asarray(pos, float), np.asarray(target, float)
+    z = pos - target; z /= np.linalg.norm(z)
+    x = np.cross([0.0, 0.0, 1.0], z); x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    q = np.zeros(4); mujoco.mju_mat2Quat(q, np.column_stack([x, y, z]).flatten())
+    return q
+
+
+def _add_real_lab(spec, wb):
+    """Diamond table, robot stand, the two webcams (camera + housing + pole)."""
+    half = REAL_TABLE_SIDE / 2
+    yaw = np.radians(REAL_TABLE_YAW_DEG)
+    table = wb.add_body(name="table", pos=[REAL_TABLE_CENTER[0], REAL_TABLE_CENTER[1], TABLE_POS[2]],
+                        quat=[np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)])
+    # the lab table is a dark charcoal board (matte); gen_vision_data's table randomization starts from this colour
+    dark = spec.add_material(name="lab_table", rgba=[0.16, 0.17, 0.19, 1.0], specular=0.15, shininess=0.1,
+                             reflectance=0.0)
+    table.add_geom(name="table_top", type=mujoco.mjtGeom.mjGEOM_BOX, size=[half, half, TABLE_HALF_SIZE[2]],
+                   material="lab_table")
+    grey = spec.add_material(name="stand_mat", rgba=[0.35, 0.36, 0.38, 1.0], specular=0.2, reflectance=0.0)
+    white = spec.add_material(name="plate_mat", rgba=[0.88, 0.88, 0.86, 1.0], specular=0.2, reflectance=0.0)
+    # the UR5e sits ON the table at its near corner (the two webcams stand at the two adjacent corners), on a thin
+    # white plate aligned with the table edges; visual only (base and table top are level within 1 mm)
+    wb.add_geom(name="robot_plate", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.15, 0.15, 0.0005],
+                pos=[0.0, 0.0, TABLE_TOP_Z + 0.0005], quat=[np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)],
+                material="plate_mat", contype=0, conaffinity=0)
+    black = spec.add_material(name="webcam_mat", rgba=[0.06, 0.06, 0.07, 1.0], specular=0.3)
+    for name, (pos, look, fovy) in REAL_CAMS.items():
+        q = _look_at_quat(pos, look)
+        wb.add_camera(name=name, pos=list(pos), quat=list(q), fovy=fovy)
+        # housing a little BEHIND the lens (camera -z = view direction), named rig_<camera>: hidden in the
+        # camera's own image by gen_vision_data (each camera sees the OTHER one, as in the lab)
+        R = np.zeros(9); mujoco.mju_quat2Mat(R, q); R = R.reshape(3, 3)
+        rig = wb.add_body(name=f"rig_{name}", pos=(np.asarray(pos) + 0.035 * R[:, 2]).tolist(), quat=list(q))
+        rig.add_geom(name=f"rig_{name}_housing", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.05, 0.022, 0.025],
+                     material="webcam_mat", contype=0, conaffinity=0)
+        top = np.asarray(pos) + 0.035 * R[:, 2] - [0, 0, 0.03]
+        pole = wb.add_body(name=f"rig_{name}_pole", pos=[top[0], top[1], (top[2] + FLOOR_Z) / 2])
+        pole.add_geom(name=f"rig_{name}_pole_geom", type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                      size=[0.012, (top[2] - FLOOR_Z) / 2, 0], material="stand_mat", contype=0, conaffinity=0)
+
+
+def build_model() -> mujoco.MjModel:
+    return build_spec().compile()
+
+
+if __name__ == "__main__":
+    spec = build_spec()
+    model = spec.compile()
+
+    OUT_XML_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUT_XML_PATH.write_text(spec.to_xml())
+    print(f"Wrote assembled scene to {OUT_XML_PATH}")
+
+    print(f"nq={model.nq} nu={model.nu} nbody={model.nbody} ncam={model.ncam}")
+    print("\nJoints:")
+    for i in range(model.njnt):
+        print(" ", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, i))
+    print("\nActuators:")
+    for i in range(model.nu):
+        print(" ", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i))
+    print("\nCameras:")
+    for i in range(model.ncam):
+        print(" ", mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_CAMERA, i))
+
+    key_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, "home")
+    if key_id >= 0:
+        print("\nfr3.xml 'home' keyframe qpos (padded with 0s for the added "
+              "gripper DOFs):", model.key_qpos[key_id])

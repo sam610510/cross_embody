@@ -17,12 +17,21 @@ import sys
 
 import numpy as np
 import pandas as pd
+import warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ce  # noqa: E402,F401  (paths)
 from ce.legacy_prior import LegacyPrior  # noqa: E402
 from ce.perception import Perception  # noqa: E402
 from ce.types import Camera  # noqa: E402
+
+
+VARIANTS = {
+    "ray": dict(single="ray"),
+    "ray_strict": dict(single="ray", single_gate=0.01, single_min_conf=0.6),
+    "hold": dict(single="hold"),
+}
 
 
 def main():
@@ -74,31 +83,34 @@ def main():
         ok = (z["nviews"] > 0)
         d = np.abs(np.where(ok[..., None], x_old - z["xyz"], 0.0)).max()
         mism.append(d)
-        # 2. task-free
-        P_new = Perception(names, len(cams), a.min_conf, yaw_slot="cube" if yaw is not None else None)
-        x_new, v_new, ex_new, modes = P_new.run_episode(uv, conf, cams, yaw, closed)
-        for k, n in enumerate(names):
-            if n not in true:
-                continue
-            t = true[n]
-            for i in range(len(uv)):
-                rows.append(dict(ep=e, obj=n, closed=bool(closed[i]),
-                                 err_old=np.linalg.norm(x_old[i, k] - t[i]) * 1000,
-                                 err_new=np.linalg.norm(x_new[i, k] - t[i]) * 1000,
-                                 mode=modes[i][k], vis_new=v_new[i, k]))
+        # 2. task-free variants (single-view handling)
+        for var, kw in VARIANTS.items():
+            P_new = Perception(names, len(cams), a.min_conf, yaw_slot="cube" if yaw is not None else None, **kw)
+            x_new, v_new, ex_new, modes = P_new.run_episode(uv, conf, cams, yaw, closed)
+            for k, n in enumerate(names):
+                if n not in true:
+                    continue
+                t = true[n]
+                for i in range(len(uv)):
+                    rows.append(dict(var=var, ep=e, obj=n, closed=bool(closed[i]),
+                                     err_old=np.linalg.norm(x_old[i, k] - t[i]) * 1000,
+                                     err_new=np.linalg.norm(x_new[i, k] - t[i]) * 1000,
+                                     mode=modes[i][k], vis_new=v_new[i, k]))
     print(f"[1] legacy reproduction: max |xyz - stored| over seen frames = {max(mism) * 1000:.4f} mm "
           f"({'OK' if max(mism) < 1e-5 else 'MISMATCH'}, float16 storage ~1e-3 mm) over {len(files)} episodes")
     r = pd.DataFrame(rows).replace([np.inf], np.nan)
-    print("[2] error to the simulator truth [mm]  (median / p95), legacy priors vs task-free")
+    print("[2] error to the simulator truth [mm], median / p95 (frames with an estimate)")
     for (o, c), g in r.groupby(["obj", "closed"]):
-        print(f"    {o:7s} gripper {'closed' if c else 'open  '}  legacy {g.err_old.median():6.1f} / "
-              f"{g.err_old.quantile(.95):6.1f}   task-free {g.err_new.median():6.1f} / {g.err_new.quantile(.95):6.1f}"
-              f"   (n={len(g)}, task-free modes: " +
-              ", ".join(f"{m} {100 * (g['mode'] == m).mean():.0f}%" for m in ("triangulated", "prior", "rejected", "held", "none")) + ")")
-        if g.err_new.quantile(.95) > 2 * g.err_old.quantile(.95) + 2:
-            print("        task-free error by mode: " + ", ".join(
-                f"{m} {gm.err_new.median():.1f}/{gm.err_new.quantile(.95):.1f}" for m, gm in g.groupby("mode")))
-
+        g0 = g[g["var"] == list(VARIANTS)[0]]
+        line = f"    {o:7s} {'closed' if c else 'open  '}  legacy {g0.err_old.median():5.1f} / {g0.err_old.quantile(.95):6.1f}"
+        for var in VARIANTS:
+            gv = g[g["var"] == var]
+            line += f" | {var} {gv.err_new.median():5.1f} / {gv.err_new.quantile(.95):6.1f}"
+        print(line)
+    print("[3] task-free modes per variant (share of frames)")
+    for (var, o), g in r.groupby(["var", "obj"]):
+        print(f"    {var:10s} {o:7s} " + ", ".join(f"{m} {100 * (g['mode'] == m).mean():.0f}%"
+                                                for m in ("triangulated", "prior", "rejected", "held", "none")))
 
 if __name__ == "__main__":
     main()

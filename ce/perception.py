@@ -31,12 +31,18 @@ YAW_OK = 0.7          # |mean yaw vector| above this: the views agree (within ~4
 
 class Perception:
     def __init__(self, names: List[str], n_cams: int = 2, min_conf: float = 0.3, max_px: float = 8.0,
-                 max_jump: float = 0.03, yaw_slot: Optional[str] = None, prior=None):
+                 max_jump: float = 0.03, yaw_slot: Optional[str] = None, prior=None, single: str = "ray",
+                 single_gate: Optional[float] = None, single_min_conf: Optional[float] = None):
+        """single: what one usable view does -- "ray" (point on its ray closest to the last estimate, if the ray
+        passes within single_gate of it) or "hold" (no update: only two consistent views move an estimate)"""
         self.names = list(names)
         self.N, self.V = len(self.names), n_cams
         self.min_conf, self.max_px, self.max_jump = min_conf, max_px, max_jump
         self.yaw_k = self.names.index(yaw_slot) if yaw_slot in self.names else None
         self.prior = prior
+        self.single = single
+        self.single_gate = max_jump if single_gate is None else single_gate
+        self.single_min_conf = min_conf if single_min_conf is None else single_min_conf
         self.reset()
 
     def reset(self):
@@ -61,7 +67,9 @@ class Perception:
                 return q, info
         q, info = triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px, prior=last,
                               max_jump=self.max_jump)
-        if q is not None and info["mode"] == "prior" and np.linalg.norm(q - last) > self.max_jump:
+        if q is not None and info["mode"] == "prior" and (
+                self.single == "hold" or np.linalg.norm(q - last) > self.single_gate
+                or c2[info["views"][0]] < self.single_min_conf):
             # one view whose ray passes far from the object's last estimate: inconsistent (a wrong detection, or the
             # object moved while only one camera sees it) -> not used; the estimate is held until it is confirmed
             return None, {"views": [], "err": None, "mode": "rejected"}

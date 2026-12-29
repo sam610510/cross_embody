@@ -23,7 +23,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from ce.types import Camera, Detections, ObjectSet
+from ce.datatypes import Camera, Detections, ObjectSet
 from vision.triangulate import closest_on_ray, ray, triangulate
 
 YAW_OK = 0.7          # |mean yaw vector| above this: the views agree (within ~45 deg in 4psi, ~11 deg in psi)

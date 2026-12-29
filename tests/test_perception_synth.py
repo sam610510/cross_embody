@@ -7,7 +7,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ce  # noqa: E402,F401
 from ce.perception import Perception  # noqa: E402
-from ce.types import Camera, Detections  # noqa: E402
+from ce.datatypes import Camera, Detections  # noqa: E402
 from vision.triangulate import project  # noqa: E402
 
 

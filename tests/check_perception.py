@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ce  # noqa: E402,F401  (paths)
 from ce.legacy_prior import LegacyPrior  # noqa: E402
 from ce.perception import Perception  # noqa: E402
-from ce.types import Camera  # noqa: E402
+from ce.datatypes import Camera  # noqa: E402
 
 
 VARIANTS = {

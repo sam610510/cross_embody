@@ -243,7 +243,7 @@ def main():
     if args.perception == "taskfree":
         import ce  # noqa: F401
         from ce.perception import Perception
-        from ce.types import Detections
+        from ce.datatypes import Detections
         PERC[0] = Perception(["cube", "tape"], 2, 0.3)
         print("[perception] task-free ce.Perception (no planes, no in-hand rule)")
     if XYZ:

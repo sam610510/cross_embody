@@ -13,7 +13,7 @@ posture: "none"  TCP only
 import numpy as np
 import torch
 
-from ce.types import Plan
+from ce.datatypes import Plan
 from decision_core.generic_control import BoxScene, GenericControl
 
 PLANE_HALF = 5.0        # half size of the box that stands for the base plane [m] (effectively infinite)

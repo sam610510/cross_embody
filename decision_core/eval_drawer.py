@@ -480,7 +480,7 @@ def main():
     PERC = None
     if args.perception == "taskfree" and use_cams:
         from ce.perception import Perception
-        from ce.types import Detections
+        from ce.datatypes import Detections
         PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube")
         print(f"[perception] task-free ce.Perception over {ENC_OBJS} (no planes, no in-hand rule)")
     hx_loc = float(D["handle"][0])

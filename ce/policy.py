@@ -7,7 +7,7 @@ Posture is OUTPUT only (posture head: key vectors + sigma, FR3 language). The ar
 import numpy as np
 import torch
 
-from ce.types import ObjectSet, Plan
+from ce.datatypes import ObjectSet, Plan
 from decision_core.model_chunk import ChunkRunner
 from decision_core.vision_core import REL_M, XYZ_C, load_vision_core, xyz_tokens
 

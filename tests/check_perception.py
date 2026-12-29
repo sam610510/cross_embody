@@ -59,7 +59,7 @@ def main():
     for f in files:
         z = np.load(f, allow_pickle=True)
         e = int(os.path.basename(f)[3:9])
-        names = [str(n) for n in z["objs"]]
+        names = [str(n) for n in z["objs"]] if "objs" in z else ["cube", "tape"]   # older token files
         uv = z["uv"].astype(float); conf = z["conf"].astype(float)
         yaw = None
         if "yaw_cam" in z and "cube" in names:                     # stored for the cube only: (F, V, 2)

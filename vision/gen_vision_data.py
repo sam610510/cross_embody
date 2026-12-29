@@ -102,6 +102,9 @@ def parse_args(argv=None):
                    "(used only when --tape is not in the scene, e.g. markers drawn at render time)")
     g.add_argument("--tape_width", type=float, default=0.010)
     g.add_argument("--tape_rgba", type=float, nargs=4, default=[0.95, 0.80, 0.10, 1.0])
+    g.add_argument("--cube_hue_range", type=float, nargs=2, default=[-7.2, 7.2], metavar=("LO", "HI"),
+                   help="cube hue offset range [deg] around its base colour (default = the old +-0.02 jitter); "
+                        "e.g. -25 80 = yellow-green .. cyan, for real cubes whose green leans blue")
     g.add_argument("--cube_yaw_deg", type=float, default=0.0, help="+- yaw range; 0 = fixed angle (v1)")
 
     g = p.add_argument_group("arm posture")
@@ -666,7 +669,13 @@ class Scene:
 
         for o in (self.cube, self.tape):
             for k, g in enumerate(o.geoms):
-                m.geom_rgba[g, :3] = jitter_colour(rng, o.rgba0[k])
+                if o is self.cube:                            # --cube_hue_range: hue offset, then the usual s / v jitter
+                    h, sv, vv = hue_of(o.rgba0[k])
+                    h = (h + rng.uniform(*a.cube_hue_range) / 360.0) % 1.0
+                    base = np.array(colorsys.hsv_to_rgb(h, sv, vv))
+                    m.geom_rgba[g, :3] = jitter_colour(rng, base, dh=0.0)
+                else:
+                    m.geom_rgba[g, :3] = jitter_colour(rng, o.rgba0[k])
 
         self.randomize_environment(rng)
 
@@ -746,7 +755,10 @@ class Scene:
             for _ in range(20):
                 col = rng.uniform(0, 1, 3)
                 h, s, v = hue_of(col)
-                if s < 0.3 or all(min(abs(h - f[0]), 1 - abs(h - f[0])) > 0.08 for f in forbid):
+                hc = hue_of(self.cube.rgba0[0])[0]               # the whole cube hue range is forbidden
+                lo_, hi_ = (hc + np.array(a.cube_hue_range) / 360.0)
+                in_cube = any(lo_ - 0.08 <= hh <= hi_ + 0.08 for hh in (h, h + 1, h - 1))
+                if s < 0.3 or (not in_cube and all(min(abs(h - f[0]), 1 - abs(h - f[0])) > 0.08 for f in forbid)):
                     break
             m.geom_rgba[g] = [*col, 1]
             obj = cube_p if rng.random() < 0.6 else tape_p

@@ -326,6 +326,14 @@ def main():
     else:
         zarm = arm.z if UR else (lambda q: emb(fk.forward(q)[:, :18])[0])
     use_tcp = bool(cfg.get("use_tcp", False))
+    OBJ_SET = list(cfg.get("objs") or [])             # object-set core (decision_core.vision_core, --objs cube,tape)
+    if OBJ_SET:
+        if not XYZ or not TS or any(o not in ("cube", "tape") for o in OBJ_SET) or int(cfg.get("n_extra", 0)):
+            raise SystemExit(f"object-set core {OBJ_SET}: needs a task-space xyz core over cube / tape, no extras")
+        if blend.on:
+            raise SystemExit("object-set core: run with --anchor_mode off (the blend reads the old 2-anchor head)")
+        OBJ_IDX = [("cube", "tape").index(o) for o in OBJ_SET]
+        print(f"[core] object set {OBJ_SET}")
     rng_t = np.random.default_rng(args.seed + 200)
 
     ds_eps = []
@@ -859,7 +867,7 @@ def main():
         tape_err0 = float(np.linalg.norm((tape_goal[:2].cpu().numpy() + 1) / 2 * [g.width, g.height] - uv_tape))
         if XYZ:
             tape_err0 = float(np.linalg.norm(xyz_now["tape"][:2] - place[:2]) * 1000)
-        ch = [zo[0].clone() for _ in range(T)]             # cube tokens (padding repeats frame 0)
+        ch = [(zo[OBJ_IDX] if OBJ_SET else zo[0]).clone() for _ in range(T)]   # cube (or object-set) tokens
         ch_ref[0] = ch
         th = [tcp_tok(qt) for _ in range(T)] if use_tcp else None
         runner.reset()
@@ -875,7 +883,8 @@ def main():
             hist = torch.stack(zh)[None]; cube_hist = torch.stack(ch)[None]
 
             def predict():
-                o, l = core(hist, f_hist, cube_hist, tape_goal[None], torch.stack(th)[None] if use_tcp else None)
+                o, l = core(hist, f_hist, cube_hist, None if OBJ_SET else tape_goal[None],
+                            torch.stack(th)[None] if use_tcp else None)
                 if core.last_anc is not None:
                     anc_store[0] = core.last_anc[0].detach()
                 o_ = o[0]
@@ -986,7 +995,7 @@ def main():
                 th.pop(0); th.append(tcp_tok(qn))
             fh.pop(0); fh.append(finger_now())
             zo, vis, rgb = see()
-            ch.pop(0); ch.append(zo[0].clone())
+            ch.pop(0); ch.append((zo[OBJ_IDX] if OBJ_SET else zo[0]).clone())
             ev["cube_vis_min"] = min(ev["cube_vis_min"], float(vis[0]))
             if ep_video[0]:
                 if args.video_layout == "views" and XYZ:

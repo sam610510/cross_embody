@@ -116,6 +116,20 @@ class GenericControl:
         self.rel_tol = rel_tol                       # stop when an iteration lowers the cost by less than this fraction
         self.last = {}
 
+    def set_spheres(self, spheres):
+        """collision spheres per link [(link, centers (k,3) in the link frame, radii (k,))] (ce/link_radius.py);
+        they replace the 10 skeleton points + r_link for the clearance term"""
+        self.sph = [(ln, torch.as_tensor(c, dtype=torch.float32, device=self.dev)) for ln, c, _ in spheres]
+        self._r = torch.cat([torch.as_tensor(r, dtype=torch.float32, device=self.dev) for _, _, r in spheres])
+
+    def _sphere_points(self, q):
+        ret = self.enc.chain.forward_kinematics(self.enc._full_q(q))
+        P = []
+        for ln, c in self.sph:
+            M = ret[ln].get_matrix()                                    # (B, 4, 4)
+            P.append((M[:, None, :3, :3] @ c[None, :, :, None])[..., 0] + M[:, None, :3, 3])
+        return torch.cat(P, 1) @ self.enc.base_R.T                     # (B, S, 3), same base axes as _key_frames
+
     def set_radius(self, r):
         """arm radius: a float or one value per arm point (10)"""
         self.r_link = r
@@ -129,6 +143,8 @@ class GenericControl:
         uE = (E - S) / (E - S).norm(dim=-1, keepdim=True).clamp_min(1e-6)
         uW = (W - S) / (W - S).norm(dim=-1, keepdim=True).clamp_min(1e-6)
         s = torch.linspace(0, 1, 4, device=q.device)[None, :, None]
+        if getattr(self, "sph", None):
+            return T, r6, uE, uW, self._sphere_points(q)                                       # (B, S, 3)
         P = torch.cat([S[:, None] + s * (E - S)[:, None], E[:, None] + s[:, 1:] * (W - E)[:, None],
                        W[:, None] + (self.tcp_frac * s[:, 1:]) * (T - W)[:, None]], 1)           # (B, 10, 3)
         return T, r6, uE, uW, P

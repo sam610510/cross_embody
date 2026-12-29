@@ -143,6 +143,74 @@ def link_radii(m, arm, gc, n_samples=200, quantile=1.0, seed=0, extra_excluded=(
     return r10, info
 
 
+# ======================================================================================== collision spheres
+def fit_spheres(m, arm, enc, prefix="arm_", per_m=20.0, max_per_link=8, pad=0.005, seed=0, q=None):
+    """Collision spheres per arm link, from the MuJoCo model's collision geoms, expressed in the FK encoder's link
+    frames (so they move with enc.chain.forward_kinematics). Links below the shoulder joint and the gripper / hand
+    are not included (same exclusions as link_radii).
+    -> list of (link_name, centers (k,3) in that link's frame, radii (k,)), info"""
+    import mujoco
+    rng = np.random.default_rng(seed)
+    d = mujoco.MjData(m)
+    name = lambda b: mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or ""
+    robot_b = set(arm.robot_b)
+    root = min(robot_b, key=lambda b: len(_ancestors(m, b)))
+    jb = [int(m.jnt_bodyid[np.where(m.jnt_qposadr == a)[0][0]]) for a in arm.qadr]
+    lower = {root} | (set(_ancestors(m, jb[0])) & robot_b) | {jb[0]}
+    skip = set(arm.grip_b) | lower | {b for b in robot_b if name(b).startswith(("hand", "arm_grip", "grip_"))}
+    q = np.asarray(arm.seed if q is None and hasattr(arm, "seed") else
+                   (q if q is not None else arm.lim.mean(1)), np.float64)
+    d.qpos[:] = m.qpos0; d.qpos[arm.qadr] = q
+    mujoco.mj_kinematics(m, d)
+    with torch.no_grad():
+        ret = enc.chain.forward_kinematics(enc._full_q(torch.tensor(q[None], dtype=enc.dtype)))
+    Rb, pb = d.xmat[root].reshape(3, 3), d.xpos[root]
+    baseR = enc.base_R.double().numpy()
+    links = set(ret.keys())
+    out, info = [], {}
+    by_body = {}
+    for g in range(m.ngeom):
+        b = int(m.geom_bodyid[g])
+        if b in robot_b and b not in skip and (m.geom_contype[g] | m.geom_conaffinity[g]):
+            by_body.setdefault(b, []).append(g)
+    for b, gs in sorted(by_body.items()):
+        ln = name(b)
+        ln = ln[len(prefix):] if ln.startswith(prefix) and ln[len(prefix):] in links else ln
+        if ln not in links:
+            raise RuntimeError(f"body {name(b)} has no link '{ln}' in the FK chain ({sorted(links)})")
+        X = np.vstack([_geom_points(m, d, g, n_prim=600, rng=rng) for g in gs])
+        xb = (X - pb) @ Rb                                   # world -> arm base (MuJoCo root frame)
+        raw = xb @ baseR                                     # -> FK chain coordinates (base_R undone)
+        M = ret[ln].get_matrix()[0].double().numpy()
+        loc = (raw - M[:3, 3]) @ M[:3, :3]                   # -> the link's own frame
+        axis = np.linalg.svd(loc - loc.mean(0), full_matrices=False)[2][0]     # principal axis of the link
+        t = (loc - loc.mean(0)) @ axis
+        ext = float(np.ptp(t))
+        k = int(np.clip(np.ceil(ext * per_m), 1, max_per_link))
+        edges = np.linspace(t.min(), t.max(), k + 1)
+        lab = np.clip(np.searchsorted(edges, t, side="right") - 1, 0, k - 1)   # slabs along the axis
+        C = np.zeros((k, 3)); r = np.zeros(k)
+        for j in range(k):
+            Xj = loc[lab == j]
+            if len(Xj):
+                C[j] = 0.5 * (Xj.min(0) + Xj.max(0))                              # bounding-box centre of the slab
+                r[j] = np.linalg.norm(Xj - C[j], axis=1).max() + pad              # pad: primitives are sampled
+        keep = r > 0
+        out.append((ln, C[keep].astype(np.float32), r[keep].astype(np.float32)))
+        info[ln] = dict(n=int(keep.sum()), r_mm=[round(float(x) * 1000) for x in r[keep]])
+    return out, info
+
+
+def apply_spheres(m, arm, gc, log=print, **kw):
+    """fit collision spheres for this arm and give them to the control layer"""
+    sph, info = fit_spheres(m, arm, gc.enc, **kw)
+    gc.set_spheres(sph)
+    n = sum(len(c) for _, c, _ in sph)
+    log(f"[control] arm collision spheres from the model's collision geometry: {n} spheres on {len(sph)} links, "
+        f"radius {min(min(r) for _, _, r in sph) * 1000:.0f}-{max(max(r) for _, _, r in sph) * 1000:.0f} mm")
+    return sph, info
+
+
 if __name__ == "__main__":
     import argparse
     import os
@@ -173,3 +241,6 @@ if __name__ == "__main__":
     r10, info = link_radii(m, arm, gc, a.samples, a.quantile)
     print(f"[{a.robot}] segment radius [mm] {info['segments']}  ({info['n_geoms']} geoms on {info['bodies']})")
     print("  per point [m]: " + " ".join(f"{x:.3f}" for x in r10))
+    sph, sinfo = fit_spheres(m, arm, enc)
+    print(f"  collision spheres ({sum(v['n'] for v in sinfo.values())}): " +
+          "  ".join(f"{k}: {v['r_mm']}" for k, v in sinfo.items()))

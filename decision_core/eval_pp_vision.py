@@ -76,7 +76,7 @@ add_arm_args(ap)
 ap.add_argument("--control", choices=["auto", "ik", "generic", "newarm"], default="auto",
                 help="auto: FR3 -> ik (tcp_ik), other arms -> newarm; generic = the generic control layer (any arm)")
 ap.add_argument("--r_link", default="0.06", help="generic control: arm link radius [m], or 'auto' (per point, from "
-                "the arm model's collision geometry: ce/link_radius.py)")
+                "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
                 help="legacy: plane / in-hand rules; taskfree: ce.Perception (no task rules) -- cores trained on tokens_tf")
 ap.add_argument("--gc_scene", choices=["table", "none", "base_plane"], default="table",
@@ -290,10 +290,13 @@ def main():
         wrap_np = arm.wrap if UR else np.zeros(len(jnt_ids), bool)
         vst = arm.vstep if UR else VSTEP.cpu().numpy()
         gc = GenericControl(enc_c, lim_np, wrap_np, BoxScene(),
-                            r_link=0.06 if args.r_link == "auto" else float(args.r_link))
+                            r_link=0.06 if args.r_link in ("auto", "spheres") else float(args.r_link))
         if args.r_link == "auto":
             from ce.link_radius import ArmView, apply_auto
             apply_auto(m, ArmView(m, "arm_mount" if UR else "fr3_link0", qadr, lim_np, wrap_np), gc)
+        if args.r_link == "spheres":                     # collision spheres per link, from the arm model
+            from ce.link_radius import ArmView, apply_spheres
+            apply_spheres(m, ArmView(m, "arm_mount" if UR else "fr3_link0", qadr, lim_np, wrap_np), gc)
         if args.gc_scene == "table":
             gc_geoms = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")]
             gc_geoms = [x for x in gc_geoms if x >= 0]

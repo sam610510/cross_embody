@@ -102,6 +102,9 @@ ap.add_argument("--gc_scene", choices=["full", "table", "none", "base_plane"], d
                      "top only; none). Physics / contact counting and the start-pose check are unchanged -- an experiment on "
                      "how far the posture hint can stand in for a missing scene model")
 ap.add_argument("--gc_threads", type=int, default=2, help="generic control: CPU threads (small problem: few is faster)")
+ap.add_argument("--posture_cmp", choices=["full", "swivel"], default="full",
+                help="generic control: compare the posture hint as full key-vector directions, or only the elbow's "
+                     "swivel (side of the shoulder->wrist axis; comparable across arms with other link lengths)")
 ap.add_argument("--r_link", default="0.06", help="generic control: arm link radius for the clearance [m], or 'auto' "
                 "(per point, from the arm model's collision geometry), or 'spheres' (collision spheres per link; "
                 "ce/link_radius.py)")
@@ -312,6 +315,7 @@ def main():
                         (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith("table")]
         enc_cpu = FKEncoder(arm.name, os.path.join(R, "configs", "robots.yaml"), project_root=R, device="cpu")
         gc = GenericControl(enc_cpu, arm.lim, arm.wrap, BoxScene(), c_post=args.c_post, sigma0=args.sigma0,
+                            post_cmp=args.posture_cmp,
                             iters=args.gc_iters, r_link=0.06 if args.r_link in ("auto", "spheres") else float(args.r_link),
                             tcp_frac=args.tcp_frac)      # small problem: CPU
         if args.r_link == "auto":

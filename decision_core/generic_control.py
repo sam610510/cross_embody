@@ -95,8 +95,14 @@ class BoxScene:
 class GenericControl:
     def __init__(self, enc, lim, wrap=None, scene=None, *, tcp_mm=1.0, rot_tol=0.02, c_post=0.05, sigma0=0.002,
                  r_link=0.06, clear=0.01, col_mm=2.0, tcp_frac=0.5, soft_deg=6.0, hard_deg=2.0, c_cont=0.3,
-                 iters=15, max_step_deg=12.0, rel_tol=1e-3, device="cpu"):
+                 iters=15, max_step_deg=12.0, rel_tol=1e-3, post_cmp="full", device="cpu"):
+        """post_cmp: how the posture hint is compared --
+             "full"   u_E, u_W as unit directions (needs the same bend angle: arm-specific)
+             "swivel" only the side the elbow points to, i.e. u_E without its component along u_W (the S->W axis);
+                      the bend angle and u_W are fixed by the TCP and this arm's link lengths, so only the swivel is
+                      comparable across arms"""
         self.enc, self.dev = enc, device
+        self.post_cmp = post_cmp
         self.dof = int(enc.arm_dof)
         lim = np.asarray(lim, np.float64).reshape(self.dof, 2)
         self.wrap = torch.as_tensor(np.zeros(self.dof, bool) if wrap is None else np.asarray(wrap, bool), device=device)
@@ -115,6 +121,12 @@ class GenericControl:
         self.iters, self.max_step = iters, math.radians(max_step_deg)
         self.rel_tol = rel_tol                       # stop when an iteration lowers the cost by less than this fraction
         self.last = {}
+
+    @staticmethod
+    def side(uE, uW):
+        """unit direction the elbow points to, perpendicular to the shoulder->wrist axis (the swivel)"""
+        e = uE - (uE * uW).sum(-1, keepdim=True) * uW
+        return e / e.norm(dim=-1, keepdim=True).clamp_min(1e-6)
 
     def set_spheres(self, spheres):
         """collision spheres per link [(link, centers (k,3) in the link frame, radii (k,))] (ce/link_radius.py);
@@ -153,8 +165,12 @@ class GenericControl:
         T, r6, uE, uW, P = self.kin(q)
         r = [(T - tgt["p"]) / (self.tcp_mm / 1000.0), (r6 - tgt["r6"]) / self.rot_tol]
         if tgt.get("uE") is not None:
-            r += [self.c_post * (uE - tgt["uE"]) / math.sqrt(float(tgt["sE"]) ** 2 + self.sigma0 ** 2),
-                  self.c_post * (uW - tgt["uW"]) / math.sqrt(float(tgt["sW"]) ** 2 + self.sigma0 ** 2)]
+            if self.post_cmp == "swivel":
+                r += [self.c_post * (self.side(uE, uW) - self.side(tgt["uE"], tgt["uW"]))
+                      / math.sqrt(float(tgt["sE"]) ** 2 + self.sigma0 ** 2)]
+            else:
+                r += [self.c_post * (uE - tgt["uE"]) / math.sqrt(float(tgt["sE"]) ** 2 + self.sigma0 ** 2),
+                      self.c_post * (uW - tgt["uW"]) / math.sqrt(float(tgt["sW"]) ** 2 + self.sigma0 ** 2)]
         if len(self.scene):
             sd = self.scene.sdf(P)
             r.append(torch.relu(self._r + self.clear - sd) / (self.col_mm / 1000.0))
@@ -228,6 +244,8 @@ class GenericControl:
                          clear_mm=float((sd - self._r).min()) * 1000 if len(self.scene) else float("inf"),
                          elbow_deg=float(torch.rad2deg(torch.arccos((uE[0] @ tgt["uE"][0]).clamp(-1, 1))))
                          if posture is not None else float("nan"),
+                         swivel_deg=float(torch.rad2deg(torch.arccos((self.side(uE, uW)[0] @ self.side(
+                             tgt["uE"], tgt["uW"])[0]).clamp(-1, 1)))) if posture is not None else float("nan"),
                          wrist_deg=float(torch.rad2deg(torch.arccos((uW[0] @ tgt["uW"][0]).clamp(-1, 1))))
                          if posture is not None else float("nan"),
                          cost=cost, near=near, ms=(time.time() - t0) * 1000)

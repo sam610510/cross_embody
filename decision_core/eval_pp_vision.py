@@ -75,6 +75,9 @@ add_anchor_args(ap)
 add_arm_args(ap)
 ap.add_argument("--control", choices=["auto", "ik", "generic", "newarm"], default="auto",
                 help="auto: FR3 -> ik (tcp_ik), other arms -> newarm; generic = the generic control layer (any arm)")
+ap.add_argument("--posture_cmp", choices=["full", "swivel"], default="full",
+                help="generic control: compare the posture hint as full key-vector directions, or only the elbow's "
+                     "swivel (side of the shoulder->wrist axis; comparable across arms with other link lengths)")
 ap.add_argument("--r_link", default="0.06", help="generic control: arm link radius [m], or 'auto' (per point, from "
                 "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
@@ -289,7 +292,7 @@ def main():
         lim_np = arm.lim if UR else m.jnt_range[jnt_ids].astype(np.float64)
         wrap_np = arm.wrap if UR else np.zeros(len(jnt_ids), bool)
         vst = arm.vstep if UR else VSTEP.cpu().numpy()
-        gc = GenericControl(enc_c, lim_np, wrap_np, BoxScene(),
+        gc = GenericControl(enc_c, lim_np, wrap_np, BoxScene(), post_cmp=args.posture_cmp,
                             r_link=0.06 if args.r_link in ("auto", "spheres") else float(args.r_link))
         if args.r_link == "auto":
             from ce.link_radius import ArmView, apply_auto

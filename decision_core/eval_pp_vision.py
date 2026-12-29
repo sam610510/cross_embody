@@ -75,7 +75,9 @@ add_anchor_args(ap)
 add_arm_args(ap)
 ap.add_argument("--control", choices=["auto", "ik", "generic", "newarm"], default="auto",
                 help="auto: FR3 -> ik (tcp_ik), other arms -> newarm; generic = the generic control layer (any arm)")
-ap.add_argument("--gc_scene", choices=["table", "none"], default="table",
+ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
+                help="legacy: plane / in-hand rules; taskfree: ce.Perception (no task rules) -- cores trained on tokens_tf")
+ap.add_argument("--gc_scene", choices=["table", "none", "base_plane"], default="table",
                 help="generic control: obstacles the control layer knows (the table top, or none)")
 ap.add_argument("--gc_vlim", type=float, default=1.0, help="generic control: velocity box factor (0 = off)")
 ap.add_argument("--gc_threads", type=int, default=2)
@@ -235,6 +237,13 @@ def main():
     m, d = sc.m, sc.d
     scB = G.Scene(gB) if XYZ else None           # second camera: a render-only copy, synced every step
     xyz_now = {"cube": None, "tape": None}
+    PERC = [None]
+    if args.perception == "taskfree":
+        import ce  # noqa: F401
+        from ce.perception import Perception
+        from ce.types import Detections
+        PERC[0] = Perception(["cube", "tape"], 2, 0.3)
+        print("[perception] task-free ce.Perception (no planes, no in-hand rule)")
     if XYZ:
         print(f"[vision] coord xyz: cameras A {CAM_A} and B {CAM_B}, 960x540, triangulated; the 'kp err' numbers "
               f"below are 3D errors in mm")
@@ -282,6 +291,9 @@ def main():
         if args.gc_scene == "table":
             gc_geoms = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")]
             gc_geoms = [x for x in gc_geoms if x >= 0]
+        if args.gc_scene == "base_plane":                 # z >= 0 in the base frame, no scene geoms
+            from ce.control import base_plane_scene
+            gc.scene = base_plane_scene(); gc_geoms = []
         if gc_geoms:
             gc.scene.update_from_mujoco(m, d, gc_geoms)
         print(f"[control] generic ({args.robot}): scene model {args.gc_scene} {len(gc_geoms)} box(es), velocity box "
@@ -471,7 +483,19 @@ def main():
         uv = (o["uv"].float() / torch.tensor([in_hw[1], in_hw[0]], device=DEV)).cpu().numpy() * [g.width, g.height]
         conf = heatmap_conf(o["prob"]).cpu().numpy()                          # (cam, obj)
         toks, vis = [], []
-        for k, key in enumerate(("cube", "tape")):
+        if PERC[0] is not None:                                # task-free perception (ce.Perception)
+            po = PERC[0](Detections(uv, conf), cams)
+            for k, key in enumerate(("cube", "tape")):
+                fresh = po.mode[k] in ("triangulated", "prior")
+                if fresh:
+                    xyz_now[key] = po.xyz[k]
+                elif xyz_now[key] is None:
+                    xyz_now[key] = np.array([0.475, 0.025, OBJECT_HALF_SIZE])
+                v = float(po.vis[k]) if fresh else 0.0
+                toks.append(xyz_tokens(torch.tensor(xyz_now[key], dtype=torch.float32, device=DEV),
+                                       torch.tensor(v, device=DEV), cfg["n_freq"]))
+                vis.append(v)
+        for k, key in enumerate(() if PERC[0] is not None else ("cube", "tape")):
             plane = (OBJECT_HALF_SIZE if not gstate[0] else None) if k == 0 else 0.0
             pr = xyz_now[key] if (k == 0 and gstate[0] and xyz_now[key] is not None) else None   # cube in the hand
             q_raw, info = triangulate(uv[:, k], conf[:, k], cams, plane_z=plane, min_w=0.3, prior=pr)
@@ -799,6 +823,8 @@ def main():
             scB.m.geom_rgba[scB.robot_geoms] = m.geom_rgba[sc.robot_geoms]
             scB.tape.set_pose(scB.m, scB.d, place[0], place[1], pyaw)
             xyz_now["cube"] = xyz_now["tape"] = None
+            if PERC[0] is not None:
+                PERC[0].reset()
             gate.update(acc=None, cand=None, n=0, off=None, closed=False)
             tgate.update(acc=None, cand=None, n=0); tape_dev[0] = 0.0
         if UR:

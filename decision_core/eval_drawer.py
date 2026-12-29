@@ -68,7 +68,8 @@ from decision_core.model import tcp_ik                                          
 from decision_core.vision_core import load_vision_core, tcp_tokens, xyz_tokens, XYZ_C          # noqa: E402
 from decision_core.anchor_blend import AnchorBlend, add_args as add_anchor_args                # noqa: E402
 from decision_core.arm_io import SimArm, robot_entry, scene_flags                             # noqa: E402
-from decision_core.generic_control import GenericControl, BoxScene                            # noqa: E402
+from decision_core.generic_control import GenericControl, BoxScene
+import ce  # noqa: E402,F401  (paths for the packaged modules)                            # noqa: E402
 import gen_vision_data as G                                                                   # noqa: E402
 from render_encode_2cam import CAM_A, CAM_B, LOOKAT, cam_args, jpeg                           # noqa: E402
 from triangulate import triangulate, ray                                                      # noqa: E402
@@ -93,7 +94,10 @@ ap.add_argument("--gc_iters", type=int, default=15, help="generic control: LM it
 ap.add_argument("--gc_vlim", type=float, default=1.0,
                 help="generic control: solve inside the joint box this arm can move per control step (velocity limit x "
                      "this factor; 0 = off: unconstrained solution, rate-limited afterwards by the command shaper)")
-ap.add_argument("--gc_scene", choices=["full", "table", "none"], default="full",
+ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
+                help="legacy: the per-object rules below (table / drawer floor planes, in-hand prior); taskfree: "
+                     "ce.Perception (no task rules) -- use with cores trained on tokens_tf")
+ap.add_argument("--gc_scene", choices=["full", "table", "none", "base_plane"], default="full",
                 help="generic control: obstacles the CONTROL LAYER knows (full = table + desk + drawer; table = the table "
                      "top only; none). Physics / contact counting and the start-pose check are unchanged -- an experiment on "
                      "how far the posture hint can stand in for a missing scene model")
@@ -307,6 +311,10 @@ def main():
         enc_cpu = FKEncoder(arm.name, os.path.join(R, "configs", "robots.yaml"), project_root=R, device="cpu")
         gc = GenericControl(enc_cpu, arm.lim, arm.wrap, BoxScene(), c_post=args.c_post, sigma0=args.sigma0,
                             iters=args.gc_iters, r_link=args.r_link, tcp_frac=args.tcp_frac)      # small problem: CPU
+        if args.gc_scene == "base_plane":                 # z >= 0 in the base frame (the arm's mounting), no scene geoms
+            from ce.control import base_plane_scene
+            gc.scene = base_plane_scene(); gc_geoms = []
+            gc.scene.update_from_mujoco = lambda *a_, **k_: None
         print(f"[control] generic: {len(gc_geoms)} obstacle boxes "
               f"{[mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) for g in gc_geoms]} | posture hint {args.posture}"
               + (f" (sigma {args.sigma_fixed})" if args.posture == "fixed" else "") + f" | scene model {args.gc_scene}")
@@ -464,6 +472,12 @@ def main():
         from object_latent import load_any_encoder
         from kp_conf import heatmap_conf
         enc, in_hw, _ = load_any_encoder(os.path.join(R, args.encoder) if not os.path.isabs(args.encoder) else args.encoder, DEV)
+    PERC = None
+    if args.perception == "taskfree" and use_cams:
+        from ce.perception import Perception
+        from ce.types import Detections
+        PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube")
+        print(f"[perception] task-free ce.Perception over {ENC_OBJS} (no planes, no in-hand rule)")
     hx_loc = float(D["handle"][0])
     floor_z = float(D["origin"][2] + D["bottom_z"]) + HALF
     to_loc = lambda p: D["R"].T @ (np.asarray(p, float) - D["origin"])
@@ -695,6 +709,8 @@ def main():
 
         # perception state (object permanence, as vision_dataset / render_encode_2cam)
         pos = {o: None for o in OBJS}; yaw_last = [None]; op_est = [0.0]
+        if PERC is not None:
+            PERC.reset()
         att = {"closed": False, "off": {}, "n": 0}               # objects held in the closed gripper (--attach)
 
         def observe(closed, tcp):
@@ -709,7 +725,18 @@ def main():
                 sync_render(None)
                 uv, conf, yv, cams = perceive()
                 xyz, nv = {}, {}
-                for o in OBJS:
+                if PERC is not None:                          # task-free perception (ce.Perception)
+                    po = PERC(Detections(uv, conf, yv), cams)
+                    for o in OBJS:
+                        k = ENC_OBJS.index(o)
+                        fresh = po.mode[k] in ("triangulated", "prior")
+                        xyz[o] = po.xyz[k] if fresh else None; nv[o] = int(round(po.vis[k] * 2)) if fresh else 0
+                    yaw_obs = (np.nan, 0)
+                    if "cube" in ENC_OBJS and po.extra.shape[1] >= 3:
+                        ex = po.extra[ENC_OBJS.index("cube")]
+                        if ex[2] > 0:
+                            yaw_obs = (float(np.arctan2(ex[1], ex[0]) / 4), 1)
+                for o in ([] if PERC is not None else OBJS):
                     k = ENC_OBJS.index(o); u2, c2 = uv[:, k], conf[:, k]
                     pr = None; plane = None
                     if o == "cube":
@@ -731,8 +758,9 @@ def main():
                         plane = float(BS.drawer_to_world(D["handle"])[2]); pr = pos["handle"]
                     q_, info = triangulate(u2, c2, cams, plane_z=plane, min_w=args.min_conf, prior=pr)
                     xyz[o] = q_; nv[o] = len(info["views"]) if q_ is not None else 0
-                yaw_obs = (np.nan, 0)
-                if yv is not None and "cube" in ENC_OBJS:
+                if PERC is None:
+                    yaw_obs = (np.nan, 0)
+                if PERC is None and yv is not None and "cube" in ENC_OBJS:
                     kc = ENC_OBJS.index("cube"); w = np.where(conf[:, kc] >= args.min_conf, conf[:, kc], 0.0)
                     if w.sum() > 0:
                         vv = (w[:, None] * yv[:, kc]).sum(0) / w.sum()

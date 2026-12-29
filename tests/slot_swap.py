@@ -28,7 +28,7 @@ R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, R); sys.path.insert(0, os.path.join(R, "fr3_pick_gen", "scripts"))
 import decision_core_dataset as _dcd  # noqa: E402
 from decision_core.model import load_frozen_stage1  # noqa: E402
-from decision_core.vision_core import load_vision_core  # noqa: E402
+from decision_core.vision_core import load_vision_core, tcp_tokens  # noqa: E402
 from decision_core.vision_dataset import build_vision_datasets  # noqa: E402
 
 
@@ -45,15 +45,20 @@ def main():
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ck = a.ckpt if os.path.isabs(a.ckpt) else os.path.join(R, a.ckpt)
     core, cfg = load_vision_core(ck, dev)
+    if cfg.get("space") != "tcp" or cfg.get("coord") != "xyz":
+        raise SystemExit("needs a task-space xyz core")
     objs = list(cfg.get("objs") or [])
-    if not objs or cfg.get("space") != "tcp":
-        raise SystemExit("needs an object-set task-space core")
+    legacy = not objs                     # old cube-history + tape-goal core: slots are cube (history) / tape (goal)
+    if legacy:
+        objs = ["cube", "tape"]
     i0, i1 = ([objs.index(n) for n in a.swap.split(",")] if a.swap else [0, 1])
+    use_tcp = bool(cfg.get("use_tcp", False))
     K, T = int(cfg["chunk"]), int(cfg["t_history"])
     _dcd.CHUNK = K
     tok_dir = a.tok_dir or cfg.get("tok_dir") or "tokens2"
-    _, va = build_vision_datasets(a.dataset, T, coord="xyz", tok_dir=tok_dir, objs=objs,
-                                  n_extra=int(cfg.get("n_extra", 0)), n_freq=int(cfg["n_freq"]), use_z=False)
+    xkw = {} if legacy else dict(objs=objs, n_extra=int(cfg.get("n_extra", 0)))
+    _, va = build_vision_datasets(a.dataset, T, coord="xyz", tok_dir=tok_dir, n_freq=int(cfg["n_freq"]), use_z=False,
+                                  **xkw)
     fk, _, _, _ = load_frozen_stage1(device=dev)
     dl = torch.utils.data.DataLoader(va, batch_size=a.batch, shuffle=True, num_workers=2, drop_last=False,
                                      generator=torch.Generator().manual_seed(0))
@@ -66,18 +71,30 @@ def main():
             qh = b["q_hist"].to(dev)
             z = fk.forward(qh.reshape(-1, 7))[:, :9].view(qh.shape[0], qh.shape[1], 9)
             f = b["finger_hist"].to(dev)
-            tok = b["cube_hist"].to(dev)                                         # (B, T, N, tok)
+            tok = b["cube_hist"].to(dev)                  # object set: (B, T, N, tok); legacy: cube (B, T, tok)
+            goal = b["tape_goal"].to(dev) if legacy else None                     # legacy: tape token (B, tok)
+            tcp = tcp_tokens(fk, qh, None, None, None, int(cfg["n_freq"]), coord="xyz") if use_tcp else None
             qc = b["q_chunk"].to(dev)
             tcp_true = fk.forward(qc.reshape(-1, 7))[:, :3].view(qc.shape[0], K, 3)
             now = z[:, -1, :3]
-            sel = b["anc_sel"][:, 0].to(dev)                                      # object of the next gripper event
-            otrue = b["obj_true"].to(dev)                                         # (B, N, 3)
+            if legacy:                                    # gripper open -> working on the cube, closed -> the tape
+                sel = (b["closed_now"].to(dev) > 0.5).long()
+                otrue = torch.stack([b["obj_now"].to(dev), b["place_now"].to(dev)], 1)
+            else:
+                sel = b["anc_sel"][:, 0].to(dev)                                  # object of the next gripper event
+                otrue = b["obj_true"].to(dev)                                     # (B, N, 3)
             for name in ("normal", "swapped"):
-                t_in = tok.clone()
-                if name == "swapped":
-                    t_in[:, :, [i0, i1]] = tok[:, :, [i1, i0]]
                 kw = dict(noise=torch.zeros(tok.shape[0], K, 9, device=dev)) if core.head == "flow" else {}
-                out, _ = core(z, f, t_in, None, None, **kw)
+                if legacy:
+                    c_in, g_in = tok, goal
+                    if name == "swapped":                 # tape token as the cube history, current cube as the goal
+                        c_in, g_in = goal[:, None].expand_as(tok).clone(), tok[:, -1].clone()
+                    out, _ = core(z, f, c_in, g_in, tcp, **kw)
+                else:
+                    t_in = tok.clone()
+                    if name == "swapped":
+                        t_in[:, :, [i0, i1]] = tok[:, :, [i1, i0]]
+                    out, _ = core(z, f, t_in, None, tcp, **kw)
                 pred = out[..., :3]                                               # (B, K, 3)
                 err[name].append((pred - tcp_true).norm(dim=-1).mean(-1).cpu())
                 mv = pred[:, -1] - now

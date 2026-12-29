@@ -17,9 +17,9 @@ POSTURES=${POSTURES:-"none head"}
 EPS=${EPS:-50}
 PP_CORE=${PP_CORE:-checkpoints/decision_core_vision_xyz_tcp_K10_bi_l10_h8_s42_pptf.pt}
 DRW_CORE=${DRW_CORE:-checkpoints/decision_core_vision_xyz_tcp_K10_bi_l10_h8_s42_drwtf.pt}
-OUT=${OUT:-logs/eval_tf}
-R_LINK=${R_LINK:-0.06}            # 0.06 | auto | spheres
-POSTURE_CMP=${POSTURE_CMP:-full}  # full | swivel
+OUT=${OUT:-logs/eval_tf10}
+R_LINK=${R_LINK:-spheres}         # protocol section 10: spheres (0.06 | auto = ablations)
+POSTURE_CMP=${POSTURE_CMP:-swivel}  # protocol section 10: swivel (full = ablation)
 mkdir -p "$OUT"
 P="--pick_gen $HOME/cross_embody/fr3_pick_gen/scripts --scene_module build_scene --cam_name d435"
 A="--ee_site tcp_site --cube object --table_geom table_top --width 768 --height 432"

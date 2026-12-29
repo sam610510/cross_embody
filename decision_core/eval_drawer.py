@@ -102,7 +102,8 @@ ap.add_argument("--gc_scene", choices=["full", "table", "none", "base_plane"], d
                      "top only; none). Physics / contact counting and the start-pose check are unchanged -- an experiment on "
                      "how far the posture hint can stand in for a missing scene model")
 ap.add_argument("--gc_threads", type=int, default=2, help="generic control: CPU threads (small problem: few is faster)")
-ap.add_argument("--r_link", type=float, default=0.06, help="generic control: arm link radius for the clearance [m]")
+ap.add_argument("--r_link", default="0.06", help="generic control: arm link radius for the clearance [m], or 'auto' "
+                "(per point, from the arm model's collision geometry: ce/link_radius.py)")
 ap.add_argument("--tcp_frac", type=float, default=0.0,
                 help="generic control: clearance checked on shoulder->elbow->wrist and this fraction of wrist->TCP (0: the "
                      "hand itself is free -- the task touches the handle / cube)")
@@ -310,7 +311,11 @@ def main():
                         (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").startswith("table")]
         enc_cpu = FKEncoder(arm.name, os.path.join(R, "configs", "robots.yaml"), project_root=R, device="cpu")
         gc = GenericControl(enc_cpu, arm.lim, arm.wrap, BoxScene(), c_post=args.c_post, sigma0=args.sigma0,
-                            iters=args.gc_iters, r_link=args.r_link, tcp_frac=args.tcp_frac)      # small problem: CPU
+                            iters=args.gc_iters, r_link=0.06 if args.r_link == "auto" else float(args.r_link),
+                            tcp_frac=args.tcp_frac)      # small problem: CPU
+        if args.r_link == "auto":
+            from ce.link_radius import ArmView, apply_auto
+            apply_auto(m, ArmView(m, min(arm.robot_b), arm.qadr, arm.lim, arm.wrap, arm.grip_b), gc)
         if args.gc_scene == "base_plane":                 # z >= 0 in the base frame (the arm's mounting), no scene geoms
             from ce.control import base_plane_scene
             gc.scene = base_plane_scene(); gc_geoms = []

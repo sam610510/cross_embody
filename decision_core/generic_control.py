@@ -108,10 +108,18 @@ class GenericControl:
         self.scene = scene if scene is not None else BoxScene(device=device)
         self.tcp_mm, self.rot_tol, self.c_post, self.sigma0 = tcp_mm, rot_tol, c_post, sigma0
         self.r_link, self.clear, self.col_mm, self.tcp_frac = r_link, clear, col_mm, tcp_frac
+        # r_link: one radius [m] for every arm point, or one per point (10 values, ce/link_radius.py from the model's
+        # collision geometry: S->E 4 points, E->W 3, W->T 3)
+        self._r = torch.as_tensor(np.asarray(r_link, np.float32), device=device)
         self.soft = math.radians(soft_deg); self.c_cont = c_cont
         self.iters, self.max_step = iters, math.radians(max_step_deg)
         self.rel_tol = rel_tol                       # stop when an iteration lowers the cost by less than this fraction
         self.last = {}
+
+    def set_radius(self, r):
+        """arm radius: a float or one value per arm point (10)"""
+        self.r_link = r
+        self._r = torch.as_tensor(np.asarray(r, np.float32), device=self.dev)
 
     # ---------------------------------------------------------------- geometry of this arm
     def kin(self, q):
@@ -133,7 +141,7 @@ class GenericControl:
                   self.c_post * (uW - tgt["uW"]) / math.sqrt(float(tgt["sW"]) ** 2 + self.sigma0 ** 2)]
         if len(self.scene):
             sd = self.scene.sdf(P)
-            r.append(torch.relu(self.r_link + self.clear - sd) / (self.col_mm / 1000.0))
+            r.append(torch.relu(self._r + self.clear - sd) / (self.col_mm / 1000.0))
         m = torch.minimum(q - self.lim_lo, self.lim_hi - q)
         m = torch.where(self.wrap[None], torch.full_like(m, 10.0), m)
         r.append(torch.relu(self.soft - m) / math.radians(1.0))
@@ -201,7 +209,7 @@ class GenericControl:
             k = int(sd.argmin()); per = self.scene.sdf_each(P[0, k])
             near = f"{self.scene.names[int(per.argmin())] if self.scene.names else int(per.argmin())}@p{k}"
         self.last = dict(pos_mm=float((T[0] - tgt["p"][0]).norm()) * 1000, rot=float((r6q[0] - tgt["r6"][0]).norm()),
-                         clear_mm=float(sd.min() - self.r_link) * 1000 if len(self.scene) else float("inf"),
+                         clear_mm=float((sd - self._r).min()) * 1000 if len(self.scene) else float("inf"),
                          elbow_deg=float(torch.rad2deg(torch.arccos((uE[0] @ tgt["uE"][0]).clamp(-1, 1))))
                          if posture is not None else float("nan"),
                          wrist_deg=float(torch.rad2deg(torch.arccos((uW[0] @ tgt["uW"][0]).clamp(-1, 1))))
@@ -269,7 +277,7 @@ if __name__ == "__main__":
         F = enc.forward(Q)
         ok = (F[:, 0] > 0.25) & (F[:, 0] < 0.65) & (F[:, 1].abs() < 0.3) & (F[:, 2] > 0.05) & (F[:, 2] < 0.35)
         _, _, _, _, Pq = gc.kin(Q)
-        ok &= (scene.sdf(Pq) > gc.r_link + gc.clear).all(1)
+        ok &= (scene.sdf(Pq) > gc._r + gc.clear).all(1)
         idx = torch.nonzero(ok)[:30, 0]
         print(f"  {int(ok.sum())} collision-free random configurations with the TCP over the table; testing {len(idx)}")
         res = []

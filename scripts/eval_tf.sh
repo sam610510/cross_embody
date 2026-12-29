@@ -7,7 +7,7 @@
 # usage:  SEEDS="1" bash scripts/eval_tf.sh            (quick check)
 #         SEEDS="1 3 4" bash scripts/eval_tf.sh        (paper; seed 2 stays reserved for the final table)
 #         TASKS="drawer" ARMS="ur5e_menagerie" POSTURES="head" SEEDS="1" bash scripts/eval_tf.sh
-#         R_LINK=spheres POSTURE_CMP=swivel OUT=logs/eval_tf_sph_sw SEEDS="1" bash scripts/eval_tf.sh
+#         POSTURE_CMP=full OUT=logs/eval_tf10_full SEEDS="1" bash scripts/eval_tf.sh
 set -u
 cd ~/cross_embody
 SEEDS=${SEEDS:-1}
@@ -19,7 +19,7 @@ PP_CORE=${PP_CORE:-checkpoints/decision_core_vision_xyz_tcp_K10_bi_l10_h8_s42_pp
 DRW_CORE=${DRW_CORE:-checkpoints/decision_core_vision_xyz_tcp_K10_bi_l10_h8_s42_drwtf.pt}
 OUT=${OUT:-logs/eval_tf10}
 R_LINK=${R_LINK:-spheres}         # protocol section 10: spheres (0.06 | auto = ablations)
-POSTURE_CMP=${POSTURE_CMP:-swivel}  # protocol section 10: swivel (full = ablation)
+POSTURE_CMP=${POSTURE_CMP:-project} # protocol section 10: project (full, swivel = ablations)
 mkdir -p "$OUT"
 P="--pick_gen $HOME/cross_embody/fr3_pick_gen/scripts --scene_module build_scene --cam_name d435"
 A="--ee_site tcp_site --cube object --table_geom table_top --width 768 --height 432"

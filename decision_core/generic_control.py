@@ -100,7 +100,12 @@ class GenericControl:
              "full"   u_E, u_W as unit directions (needs the same bend angle: arm-specific)
              "swivel" only the side the elbow points to, i.e. u_E without its component along u_W (the S->W axis);
                       the bend angle and u_W are fixed by the TCP and this arm's link lengths, so only the swivel is
-                      comparable across arms"""
+                      comparable across arms
+             "project" the key-vector error projected onto THIS arm's self-motion: the key-vector directions the arm
+                      can produce while the TCP stays fixed (A = J_k N, N = null space of the TCP Jacobian), in the
+                      sigma-whitened metric -- task-priority redundancy resolution (Nakamura 1987, Siciliano &
+                      Slotine 1991) with the hint as the secondary task; = swivel for a 7-DOF arm, nothing for a 6-DOF
+                      arm (the hint then only ranks the start branches), more directions for more joints"""
         self.enc, self.dev = enc, device
         self.post_cmp = post_cmp
         self.dof = int(enc.arm_dof)
@@ -121,6 +126,20 @@ class GenericControl:
         self.iters, self.max_step = iters, math.radians(max_step_deg)
         self.rel_tol = rel_tol                       # stop when an iteration lowers the cost by less than this fraction
         self.last = {}
+
+    def null_projector(self, q, tgt, eps=1e-4, rtol=1e-3):
+        """whitened projector onto the key-vector directions this arm can change at q without moving the TCP"""
+        eye = torch.eye(self.dof, device=self.dev)
+        T, r6, uE, uW, _ = self.kin(torch.cat([q, q + eps * eye], 0))
+        f = torch.cat([T, 0.3 * r6], -1); k = torch.cat([uE, uW], -1)
+        Jf = ((f[1:] - f[:1]) / eps).T; Jk = ((k[1:] - k[:1]) / eps).T                  # (9, n), (6, n)
+        U, S, Vh = torch.linalg.svd(Jf, full_matrices=True)
+        rank = int((S > rtol * S.max()).sum())
+        N = Vh[rank:].T                                                                  # (n, m)
+        if N.shape[1] == 0:
+            return None
+        A = tgt["w"][0][:, None] * (Jk @ N)                                              # (6, m) whitened
+        return A @ torch.linalg.pinv(A, rtol=1e-6)                                       # (6, 6)
 
     @staticmethod
     def side(uE, uW):
@@ -165,8 +184,12 @@ class GenericControl:
         T, r6, uE, uW, P = self.kin(q)
         r = [(T - tgt["p"]) / (self.tcp_mm / 1000.0), (r6 - tgt["r6"]) / self.rot_tol]
         if tgt.get("uE") is not None:
-            if self.post_cmp == "swivel":
-                r += [self.c_post * (self.side(uE, uW) - self.side(tgt["uE"], tgt["uW"]))
+            if self.post_cmp == "project":
+                if tgt.get("Pw") is not None:
+                    e = torch.cat([uE - tgt["uE"], uW - tgt["uW"]], -1) * tgt["w"]          # whitened error (B, 6)
+                    r += [self.c_post * (e @ tgt["Pw"].T)]
+            elif self.post_cmp == "swivel":
+                r += [self.c_post * (self.side(uE, uW) - self.side(tgt["uE"], uW))     # hint's side about the arm's axis
                       / math.sqrt(float(tgt["sE"]) ** 2 + self.sigma0 ** 2)]
             else:
                 r += [self.c_post * (uE - tgt["uE"]) / math.sqrt(float(tgt["sE"]) ** 2 + self.sigma0 ** 2),
@@ -206,6 +229,10 @@ class GenericControl:
                    r6=torch.as_tensor(r6, dtype=torch.float32, device=dev).reshape(1, 6), q0=q.clone())
         if posture is not None:
             tgt.update(uE=posture["uE"].to(dev)[None], uW=posture["uW"].to(dev)[None], sE=posture["sE"], sW=posture["sW"])
+            if self.post_cmp == "project":
+                wE = 1.0 / math.sqrt(float(posture["sE"]) ** 2 + self.sigma0 ** 2)
+                wW = 1.0 / math.sqrt(float(posture["sW"]) ** 2 + self.sigma0 ** 2)
+                tgt["w"] = torch.tensor([[wE] * 3 + [wW] * 3], dtype=torch.float32, device=dev)
         lo, hi = self.lo, self.hi
         if dq_max is not None:
             dm = torch.as_tensor(dq_max, dtype=torch.float32, device=dev).reshape(1, -1)
@@ -214,8 +241,14 @@ class GenericControl:
         q = torch.max(torch.min(q, hi), lo)
         eye = torch.eye(self.dof, device=dev)
         eps, mu = 1e-4, 1e-3
+        proj = posture is not None and self.post_cmp == "project"
+        if proj:
+            tgt["Pw"] = self.null_projector(q, tgt)
         rr = self.residual(q, tgt)[0]; cost = float(rr @ rr); c_prev = cost
         for _ in range(iters or self.iters):
+            if proj and _ > 0:                       # projector at the current iterate, constant inside the step
+                tgt["Pw"] = self.null_projector(q, tgt)
+                rr = self.residual(q, tgt)[0]; cost = float(rr @ rr)
             Rb = self.residual(torch.cat([q, q + eps * eye], 0), tgt)
             r = Rb[0]; J = ((Rb[1:] - r) / eps).T                          # (R, dof)
             H = J.T @ J; g = J.T @ r
@@ -245,7 +278,7 @@ class GenericControl:
                          elbow_deg=float(torch.rad2deg(torch.arccos((uE[0] @ tgt["uE"][0]).clamp(-1, 1))))
                          if posture is not None else float("nan"),
                          swivel_deg=float(torch.rad2deg(torch.arccos((self.side(uE, uW)[0] @ self.side(
-                             tgt["uE"], tgt["uW"])[0]).clamp(-1, 1)))) if posture is not None else float("nan"),
+                             tgt["uE"], uW)[0]).clamp(-1, 1)))) if posture is not None else float("nan"),  # arm's axis
                          wrist_deg=float(torch.rad2deg(torch.arccos((uW[0] @ tgt["uW"][0]).clamp(-1, 1))))
                          if posture is not None else float("nan"),
                          cost=cost, near=near, ms=(time.time() - t0) * 1000)
@@ -270,7 +303,10 @@ class GenericControl:
                 q = self.solve(q, p, r6, posture)
             L = self.last
             ok = L["pos_mm"] < 3.0 and L["clear_mm"] > 0.0
-            key = (not ok, L["cost"])
+            if posture is not None and self.post_cmp == "project":
+                key = (not ok, L["swivel_deg"], L["cost"])    # branches: the elbow side closest to the hint
+            else:
+                key = (not ok, L["cost"])
             if best is None or key < best[0]:
                 best = (key, q.clone(), dict(L))
         self.last = best[2]

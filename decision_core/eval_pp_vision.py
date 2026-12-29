@@ -75,9 +75,9 @@ add_anchor_args(ap)
 add_arm_args(ap)
 ap.add_argument("--control", choices=["auto", "ik", "generic", "newarm"], default="auto",
                 help="auto: FR3 -> ik (tcp_ik), other arms -> newarm; generic = the generic control layer (any arm)")
-ap.add_argument("--posture_cmp", choices=["full", "swivel"], default="full",
+ap.add_argument("--posture_cmp", choices=["full", "swivel", "project"], default="full",
                 help="generic control: compare the posture hint as full key-vector directions, or only the elbow's "
-                     "swivel (side of the shoulder->wrist axis; comparable across arms with other link lengths)")
+                     "swivel (side of the shoulder->wrist axis), or project (key-vector error projected onto the arm's self-motion)")
 ap.add_argument("--r_link", default="0.06", help="generic control: arm link radius [m], or 'auto' (per point, from "
                 "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",

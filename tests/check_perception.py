@@ -87,14 +87,17 @@ def main():
                                  err_new=np.linalg.norm(x_new[i, k] - t[i]) * 1000,
                                  mode=modes[i][k], vis_new=v_new[i, k]))
     print(f"[1] legacy reproduction: max |xyz - stored| over seen frames = {max(mism) * 1000:.4f} mm "
-          f"({'OK' if max(mism) < 1e-6 else 'MISMATCH'}) over {len(files)} episodes")
+          f"({'OK' if max(mism) < 1e-5 else 'MISMATCH'}, float16 storage ~1e-3 mm) over {len(files)} episodes")
     r = pd.DataFrame(rows).replace([np.inf], np.nan)
     print("[2] error to the simulator truth [mm]  (median / p95), legacy priors vs task-free")
     for (o, c), g in r.groupby(["obj", "closed"]):
         print(f"    {o:7s} gripper {'closed' if c else 'open  '}  legacy {g.err_old.median():6.1f} / "
               f"{g.err_old.quantile(.95):6.1f}   task-free {g.err_new.median():6.1f} / {g.err_new.quantile(.95):6.1f}"
               f"   (n={len(g)}, task-free modes: " +
-              ", ".join(f"{m} {100 * (g['mode'] == m).mean():.0f}%" for m in ("triangulated", "prior", "held", "none")) + ")")
+              ", ".join(f"{m} {100 * (g['mode'] == m).mean():.0f}%" for m in ("triangulated", "prior", "rejected", "held", "none")) + ")")
+        if g.err_new.quantile(.95) > 2 * g.err_old.quantile(.95) + 2:
+            print("        task-free error by mode: " + ", ".join(
+                f"{m} {gm.err_new.median():.1f}/{gm.err_new.quantile(.95):.1f}" for m, gm in g.groupby("mode")))
 
 
 if __name__ == "__main__":

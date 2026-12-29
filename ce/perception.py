@@ -5,7 +5,8 @@ TASK-FREE. The same rules for every object, every task and every arm:
   1. image encoder -> per camera and object slot: keypoint, confidence (heatmap mass), visibility gate, yaw vector
   2. two usable views       -> free triangulation (no plane, no scene geometry); a jump of more than max_jump from
                                the object's own last estimate is treated as a disagreement (keep the better view)
-     one usable view        -> the point on that view's ray closest to the object's own last estimate
+     one usable view        -> the point on that view's ray closest to the object's own last estimate, if the ray
+                               passes within max_jump of it (else the view is rejected and the estimate held)
      no usable view         -> hold the last estimate, visibility 0
      seen again after being hidden -> two consistent views are accepted without the jump test (it may have moved)
   3. yaw: confidence-weighted mean of the (cos 4psi, sin 4psi) vectors of the usable views
@@ -58,8 +59,13 @@ class Perception:
             q, info = triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px)
             if q is not None and len(info["views"]) >= 2 and np.max(info["err"]) <= self.max_px:
                 return q, info
-        return triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px, prior=last,
-                           max_jump=self.max_jump)
+        q, info = triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px, prior=last,
+                              max_jump=self.max_jump)
+        if q is not None and info["mode"] == "prior" and np.linalg.norm(q - last) > self.max_jump:
+            # one view whose ray passes far from the object's last estimate: inconsistent (a wrong detection, or the
+            # object moved while only one camera sees it) -> not used; the estimate is held until it is confirmed
+            return None, {"views": [], "err": None, "mode": "rejected"}
+        return q, info
 
     # ------------------------------------------------------------------ one step
     def __call__(self, det: Detections, cams: List[Camera], closed: bool = False, tcp=None) -> ObjectSet:
@@ -78,7 +84,8 @@ class Perception:
                 mode.append(info["mode"])
             else:
                 self.age[k] += 1
-                mode.append("held" if self.last[k] is not None else "none")
+                mode.append("rejected" if info.get("mode") == "rejected" else
+                            "held" if self.last[k] is not None else "none")
             xyz[k] = self.last[k] if self.last[k] is not None else np.nan
         if self.prior is not None:
             self.prior.end(self.last, ctx)

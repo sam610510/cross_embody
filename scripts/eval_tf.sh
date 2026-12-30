@@ -25,10 +25,11 @@ OUT=${OUT:-logs/eval_tf10}
 R_LINK=${R_LINK:-spheres}         # protocol section 10: spheres (0.06 | auto = ablations)
 POSTURE_CMP=${POSTURE_CMP:-project} # protocol section 10: project (full, swivel = ablations)
 PERCEPTION=${PERCEPTION:-taskfree} # taskfree | legacy (old rule-based cores, comparison only)
+PERC_FILT=${PERC_FILT:-none}       # none | kf (per-object Kalman filter; cores trained on tokens_tfkf)
 mkdir -p "$OUT"
 P="--pick_gen $HOME/cross_embody/fr3_pick_gen/scripts --scene_module build_scene --cam_name d435"
 A="--ee_site tcp_site --cube object --table_geom table_top --width 768 --height 432"
-COMMON="--perception $PERCEPTION --gc_scene base_plane --control generic --anchor_mode off --r_link $R_LINK --posture_cmp $POSTURE_CMP"
+COMMON="--perception $PERCEPTION --gc_scene base_plane --control generic --anchor_mode off --r_link $R_LINK --posture_cmp $POSTURE_CMP --perc_filt $PERC_FILT"
 
 for seed in $SEEDS; do for task in $TASKS; do for arm in $ARMS; do for post in $POSTURES; do
   log="$OUT/${task}_${arm}_${post}_s${seed}.log"

@@ -82,6 +82,9 @@ ap.add_argument("--r_link", default="0.06", help="generic control: arm link radi
                 "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
                 help="legacy: plane / in-hand rules; taskfree: ce.Perception (no task rules) -- cores trained on tokens_tf")
+ap.add_argument("--perc_filt", choices=["none", "kf"], default="none",
+                help="task-free perception: kf = per-object Kalman filter, confidence-calibrated view noise "
+                     "(ce/conf_calib.json from scripts/calib_conf.py) -- the core should be trained on tokens made the same way")
 ap.add_argument("--perc_diag", action="store_true",
                 help="DIAGNOSTIC (task-free perception): every step, per object: perception mode (triangulated / prior = one "
                      "view / held / rejected), views used, encoder confidence and GEOMETRIC visibility per camera (ray cast "
@@ -252,7 +255,7 @@ def main():
         import ce  # noqa: F401
         from ce.perception import Perception
         from ce.datatypes import Detections
-        PERC[0] = Perception(["cube", "tape"], 2, 0.3)
+        PERC[0] = Perception(["cube", "tape"], 2, 0.3, filt=args.perc_filt)
         print("[perception] task-free ce.Perception (no planes, no in-hand rule)")
     if XYZ:
         print(f"[vision] coord xyz: cameras A {CAM_A} and B {CAM_B}, 960x540, triangulated; the 'kp err' numbers "

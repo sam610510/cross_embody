@@ -41,8 +41,10 @@ def main():
             for k, n in enumerate(names):
                 mk = m[:, :, k]
                 C.append(conf[:, :, k][mk]); E.append(e[:, :, k][mk]); O.append(np.full(mk.sum(), n))
-            if "cube_pos" in z and len(z["cube_pos"]) > 1:
-                V.append(np.linalg.norm(np.diff(z["cube_pos"].astype(float), axis=0), axis=1))
+            for key in ("cube_pos", "handle_pos"):              # every object that moves in the training data
+                if key in z and np.asarray(z[key]).ndim == 2 and len(z[key]) > 1:
+                    v_ = np.linalg.norm(np.diff(z[key].astype(float), axis=0), axis=1)
+                    V.append(v_[np.isfinite(v_)])
             nf += 1
     if not nf:
         raise SystemExit("no token files with true_uv")
@@ -69,7 +71,7 @@ def main():
         v = np.concatenate(V) * 1000
         out["speed_mm_per_step"] = {q: float(np.percentile(v, q)) for q in (50, 90, 99, 99.9)}
         out["speed_mm_per_step"]["max"] = float(v.max())
-        print(f"  cube speed per step (true positions): median {np.median(v):.2f}  p90 {np.percentile(v, 90):.2f}  "
+        print(f"  object speed per step (cube + drawer handle (true positions): median {np.median(v):.2f}  p90 {np.percentile(v, 90):.2f}  "
               f"p99 {np.percentile(v, 99):.2f}  p99.9 {np.percentile(v, 99.9):.2f}  max {v.max():.2f} mm")
     json.dump(out, open(a.out, "w"), indent=1)
     print(f"-> {a.out}")

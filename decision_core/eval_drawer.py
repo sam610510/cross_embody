@@ -123,6 +123,8 @@ ap.add_argument("--start_src", choices=["head", "fr3"], default="head",
                 help="start-branch hint: head = the core's posture head; fr3 = the FR3 start posture of the episode (no "
                      "posture head needed -- as eval_pp_vision.py). With --posture none: only the start uses it")
 ap.add_argument("--replay_start", type=int, default=0, help="--replay: first expert episode (e.g. to trace one)")
+ap.add_argument("--perc_filt", choices=["none", "kf"], default="none",
+                help="task-free perception: kf = per-object Kalman filter, confidence-calibrated view noise")
 ap.add_argument("--perc_diag", action="store_true",
                 help="DIAGNOSTIC: every step, per object: estimation error vs the true position, encoder confidence and the "
                      "GEOMETRIC visibility from each camera (ray cast) -> per-episode / final table: occluded vs visible-but-"
@@ -489,7 +491,7 @@ def main():
     if args.perception == "taskfree" and use_cams:
         from ce.perception import Perception
         from ce.datatypes import Detections
-        PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube")
+        PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube", filt=args.perc_filt)
         print(f"[perception] task-free ce.Perception over {ENC_OBJS} (no planes, no in-hand rule)")
     hx_loc = float(D["handle"][0])
     floor_z = float(D["origin"][2] + D["bottom_z"]) + HALF

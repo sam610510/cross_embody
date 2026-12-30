@@ -1,0 +1,91 @@
+"""
+Synthetic check of Perception(filt="kf") -- no simulator, no encoder.
+  1. static object, partly hidden for 60 steps: both views give a BIASED keypoint (6 cm on the table) with low
+     confidence -> the old estimator follows it, the filter must not
+  2. moving object (2 cm/step... below q) seen with high confidence -> the filter must track it (lag < 1 cm)
+  3. object moved 15 cm while hidden for 40 steps -> re-acquired after it is seen again
+  4. one confident wrong view (100 px off) -> gated
+  python tests/test_perception_kf.py
+"""
+import json
+import os
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ce  # noqa: E402,F401
+from ce.datatypes import Detections  # noqa: E402
+from ce.perception import Perception  # noqa: E402
+from vision.triangulate import project  # noqa: E402
+
+
+def look_at(pos, target):
+    z = np.asarray(pos) - target; z /= np.linalg.norm(z)
+    x = np.cross([0, 0, 1.0], z); x /= np.linalg.norm(x); y = np.cross(z, x)
+    return np.column_stack([x, y, z])
+
+
+W, H, fovy = 960, 540, 42.0
+f = 0.5 * H / np.tan(np.radians(fovy) / 2)
+K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1.0]])
+C0 = np.array([0.475, 0.025, 0.0])
+CAMS = [(K, np.array([0.85, 0.65, 0.50]), look_at([0.85, 0.65, 0.50], C0)),
+        (K, np.array([0.85, -0.65, 0.50]), look_at([0.85, -0.65, 0.50], C0))]
+CAL = {"edges": [0.0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 1.01],
+       "sigma_px": {"all": [91.6, 60.2, 55.5, 51.4, 47.8, 32.7, 2.6, 0.5, 3.0, 4.4]},
+       "speed_mm_per_step": {"99": 8.31}}
+rng = np.random.default_rng(0)
+
+
+def det(p, conf, bias=None, noise=0.3):
+    uv = np.stack([project(p, *c)[0] for c in CAMS]) + rng.normal(0, noise, (2, 2))
+    if bias is not None:
+        uv = np.stack([project(p + bias, *c)[0] for c in CAMS])
+    return uv[:, None, :], np.array(conf, float)[:, None]
+
+
+def run(per, seq):
+    per.reset(); out = []
+    for uv, c in seq:
+        out.append(per(Detections(uv, c), CAMS).xyz[0].copy())
+    return np.array(out)
+
+
+def main():
+    path = os.path.join(tempfile.mkdtemp(), "cal.json"); json.dump(CAL, open(path, "w"))
+    kf = Perception(["o"], 2, 0.3, filt="kf", calib=path); old = Perception(["o"], 2, 0.3)
+    ok = True
+    # 1 static, biased low-confidence views
+    p = C0.copy()
+    seq = [det(p, [0.82, 0.82]) for _ in range(20)] + [det(p, [0.6, 0.62], bias=np.array([0.06, 0, 0]))
+                                                         for _ in range(60)] + [det(p, [0.82, 0.82]) for _ in range(5)]
+    for name, per in (("old", old), ("kf", kf)):
+        e = np.linalg.norm(run(per, seq) - p, axis=1) * 1000
+        print(f"1 static, biased low-conf views: {name:3s} max err {e.max():5.1f} mm")
+    e = np.linalg.norm(run(kf, seq) - p, axis=1) * 1000; ok &= e.max() < 10
+    # 2 moving at 6 mm/step, high confidence
+    P = [C0 + np.array([0.006 * t, 0.003 * t, 0.002 * t]) for t in range(60)]
+    e = np.linalg.norm(run(kf, [det(q, [0.83, 0.81]) for q in P]) - np.array(P), axis=1)[5:] * 1000
+    print(f"2 moving 6.7 mm/step:            kf  max lag {e.max():5.1f} mm"); ok &= e.max() < 10
+    # 3 moved while hidden
+    p2 = C0 + np.array([0.15, 0.0, 0.0])
+    seq = [det(C0, [0.82, 0.82]) for _ in range(10)] + [det(C0, [0.0, 0.0]) for _ in range(40)] + \
+          [det(p2, [0.82, 0.82]) for _ in range(30)]
+    x = run(kf, seq); e = np.linalg.norm(x[-10:] - p2, axis=1) * 1000
+    first = next((t for t in range(50, 80) if np.linalg.norm(x[t] - p2) < 0.01), None)
+    print(f"3 moved 15 cm while hidden 40 steps: re-acquired at step {first}, final err {e.max():5.1f} mm")
+    ok &= first is not None and e.max() < 5
+    # 4 one confident wrong view
+    seq = [det(C0, [0.82, 0.82]) for _ in range(20)]
+    uv, c = det(C0, [0.82, 0.82]); uv[0, 0] += [100.0, 0.0]
+    x = run(kf, seq + [(uv, c)] * 3)
+    e = np.linalg.norm(x[-1] - C0) * 1000
+    print(f"4 one view 100 px off (3 steps):  kf  err {e:5.1f} mm"); ok &= e < 5
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

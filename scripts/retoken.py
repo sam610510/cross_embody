@@ -33,6 +33,7 @@ def main():
     ap.add_argument("--out", default="tokens_tf")
     ap.add_argument("--single", default="ray", choices=["ray", "hold"])
     ap.add_argument("--min_conf", type=float, default=0.3)
+    ap.add_argument("--filt", default="none", choices=["none", "kf"], help="kf: per-object Kalman filter (ce/conf_calib.json)")
     ap.add_argument("--overwrite", action="store_true")
     a = ap.parse_args()
     src, dst = os.path.join(a.dataset, a.src), os.path.join(a.dataset, a.out)
@@ -50,7 +51,7 @@ def main():
         uv, conf = z["uv"].astype(float), z["conf"].astype(float)
         V = uv.shape[1]
         cams = [Camera(z["cam_K"][k], z["cam_pos"][k], z["cam_xmat"][k]) for k in range(V)]
-        P = Perception(names, V, a.min_conf, single=a.single)
+        P = Perception(names, V, a.min_conf, single=a.single, filt=a.filt)
         F = len(uv)
         xyz = np.full((F, len(names), 3), np.nan, np.float32); nv = np.zeros((F, len(names)), np.int8)
         pf = np.asarray(z.get("pair_frames", np.zeros(0)), int)
@@ -69,7 +70,7 @@ def main():
             fresh = np.array([m in ("triangulated", "prior") for m in o.mode])
             xyz[i][fresh] = o.xyz[fresh]                     # unseen: nan / 0 views (the dataset holds the last one)
             nv[i] = np.where(fresh, np.round(o.vis * V), 0)
-        z.update(xyz=xyz, nviews=nv, reproj=np.full(nv.shape, np.nan, np.float32), perception=f"ce.taskfree.{a.single}")
+        z.update(xyz=xyz, nviews=nv, reproj=np.full(nv.shape, np.nan, np.float32), perception=f"ce.taskfree.{a.single}" + (".kf" if a.filt == "kf" else ""))
         if has_pairs:
             z.update(xyz_pair=xyzp, nviews_pair=nvp)
         np.savez(out, **z)

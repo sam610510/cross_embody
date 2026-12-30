@@ -10,6 +10,15 @@ TASK-FREE. The same rules for every object, every task and every arm:
      no usable view         -> hold the last estimate, visibility 0
      seen again after being hidden -> two consistent views are accepted without the jump test (it may have moved)
   3. yaw: confidence-weighted mean of the (cos 4psi, sin 4psi) vectors of the usable views
+FILTERED variant (filt="kf", the journal model): one Kalman filter per object, same for every object --
+  state            3D position, covariance P; constant-position model with process noise q per step
+  measurement      each usable view is a RAY: it constrains the 2 directions perpendicular to it, with noise
+                   sigma_px(conf) * range / focal  (sigma_px(conf) calibrated on TRAINING data, scripts/calib_conf.py)
+  informative      a view whose 3D noise exceeds q (it tells less than one step of motion) is not used
+  gate             a view whose innovation is outside the 99.7 % ellipse (chi2, 2 dof) is rejected; P keeps growing
+                   by q^2 per step, so a moved object is re-acquired once its uncertainty covers the new position
+  start            first two informative views that agree (reprojection <= max_px) -> triangulated, P from their noise
+  q                99th percentile of the object speed per step in the training data (scripts/calib_conf.py)
 There is no table height, no drawer, no "object in the hand" rule: when an object is hidden, the core sees
 visibility 0 and its own TCP history and has to learn what happens (e.g. a grasped object moves with the hand).
 
@@ -32,7 +41,8 @@ YAW_OK = 0.7          # |mean yaw vector| above this: the views agree (within ~4
 class Perception:
     def __init__(self, names: List[str], n_cams: int = 2, min_conf: float = 0.3, max_px: float = 8.0,
                  max_jump: float = 0.03, yaw_slot: Optional[str] = None, prior=None, single: str = "ray",
-                 single_gate: Optional[float] = None, single_min_conf: Optional[float] = None):
+                 single_gate: Optional[float] = None, single_min_conf: Optional[float] = None,
+                 filt: str = "none", calib: Optional[str] = None):
         """single: what one usable view does -- "ray" (point on its ray closest to the last estimate, if the ray
         passes within single_gate of it) or "hold" (no update: only two consistent views move an estimate)"""
         self.names = list(names)
@@ -43,17 +53,86 @@ class Perception:
         self.single = single
         self.single_gate = max_jump if single_gate is None else single_gate
         self.single_min_conf = min_conf if single_min_conf is None else single_min_conf
+        self.filt = filt
+        if filt == "kf":
+            import json, os
+            path = calib or os.path.join(os.path.dirname(os.path.abspath(__file__)), "conf_calib.json")
+            cal = json.load(open(path))
+            sig = list(cal["sigma_px"]["all"])
+            for i in range(len(sig)):                              # empty bins: nearest calibrated one
+                if sig[i] is None:
+                    js = [j for j in range(len(sig)) if sig[j] is not None]
+                    sig[i] = sig[min(js, key=lambda j: abs(j - i))]
+            self._edges, self._sig = np.asarray(cal["edges"], float), np.asarray(sig, float)
+            self.q = float(cal["speed_mm_per_step"]["99"]) / 1000.0
+            self.gate2 = 11.83                                     # chi2(2 dof), 99.73 %
+        elif filt != "none":
+            raise ValueError(filt)
         self.reset()
+
+    def sigma_px(self, c):
+        """calibrated per-view keypoint error [px] at confidence c (training data)"""
+        i = int(np.clip(np.searchsorted(self._edges, c, side="right") - 1, 0, len(self._sig) - 1))
+        return float(self._sig[i])
 
     def reset(self):
         self.last = [None] * self.N           # last estimate per object
         self.age = [0] * self.N               # steps since that estimate was made
         self.yaw_last = None
+        self.P = [None] * self.N               # filt="kf": covariance per object
         if self.prior is not None:
             self.prior.reset()
 
     # ------------------------------------------------------------------ one object
+    def _locate_kf(self, k, uv2, c2, cams):
+        use = [i for i in range(self.V) if c2[i] >= self.min_conf and np.all(np.isfinite(uv2[i]))]
+        use.sort(key=lambda i: -c2[i])
+        x = self.last[k]
+        if x is None or self.P[k] is None:                         # start: two informative views that agree
+            if len(use) < 2:
+                return None, {"views": [], "err": None, "mode": "none"}
+            q_, info = triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px)
+            if q_ is None or len(info["views"]) < 2:
+                return None, {"views": [], "err": None, "mode": "none"}
+            s3 = [self._sigma3(q_, uv2[i], c2[i], cams[i]) for i in info["views"]]
+            if max(s3) > self.q:
+                return None, {"views": [], "err": None, "mode": "none"}
+            self.P[k] = np.eye(3) * max(s3) ** 2
+            return q_, info
+        x = np.array(x, float); P = self.P[k] + np.eye(3) * self.q ** 2
+        acc, rej = [], 0
+        for i in use:
+            o, d = ray(uv2[i], *cams[i])
+            s3 = self._sigma3(x, uv2[i], c2[i], cams[i])
+            if s3 is None or s3 > self.q:                          # not informative (or behind the camera)
+                continue
+            a = np.cross(d, [0.0, 0.0, 1.0] if abs(d[2]) < 0.9 else [1.0, 0.0, 0.0]); a /= np.linalg.norm(a)
+            B = np.stack([a, np.cross(d, a)])                      # 2x3, perpendicular to the ray
+            nu = B @ (o - x)
+            S = B @ P @ B.T + np.eye(2) * s3 ** 2
+            if float(nu @ np.linalg.solve(S, nu)) > self.gate2:
+                rej += 1
+                continue
+            G = P @ B.T @ np.linalg.inv(S)
+            x = x + G @ nu; P = (np.eye(3) - G @ B) @ P; P = 0.5 * (P + P.T)
+            acc.append(i)
+        self.P[k] = P
+        if acc:
+            return x, {"views": acc, "err": None, "mode": "triangulated" if len(acc) >= 2 else "prior"}
+        self.last[k] = x                                           # unchanged position, grown covariance
+        return None, {"views": [], "err": None, "mode": "rejected" if rej else "held"}
+
+    def _sigma3(self, x, uv, c, cam):
+        """3D noise [m] of one view's ray near x: calibrated pixel noise * range / focal length"""
+        o, d = ray(uv, *cam)
+        r = float(np.dot(np.asarray(x) - o, d))
+        if r <= 0:
+            return None
+        return self.sigma_px(c) * r / float(cam[0][0, 0])
+
     def _locate(self, k, uv2, c2, cams, ctx):
+        if self.filt == "kf" and self.prior is None:
+            return self._locate_kf(k, uv2, c2, cams)
         last = self.last[k]
         if self.prior is not None:                                    # legacy check only
             plane, pr = self.prior.plane_and_prior(self.names[k], uv2, c2, cams, last, ctx)

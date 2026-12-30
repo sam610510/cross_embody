@@ -82,6 +82,11 @@ ap.add_argument("--r_link", default="0.06", help="generic control: arm link radi
                 "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
                 help="legacy: plane / in-hand rules; taskfree: ce.Perception (no task rules) -- cores trained on tokens_tf")
+ap.add_argument("--perc_diag", action="store_true",
+                help="DIAGNOSTIC (task-free perception): every step, per object: perception mode (triangulated / prior = one "
+                     "view / held / rejected), views used, encoder confidence and GEOMETRIC visibility per camera (ray cast "
+                     "against the scene incl. the arm), estimation error vs the true position -> table at the end; rows "
+                     "saved to logs/perc_diag_pp_<robot>_<posture>_s<seed>.npz")
 ap.add_argument("--gc_scene", choices=["table", "none", "base_plane"], default="table",
                 help="generic control: obstacles the control layer knows (the table top, or none)")
 ap.add_argument("--gc_vlim", type=float, default=1.0, help="generic control: velocity box factor (0 = off)")
@@ -460,6 +465,14 @@ def main():
 
     tgate = {"acc": None, "cand": None, "n": 0}
     tape_dev = [0.0]                                       # largest error of the tape position the core got [mm]
+    pdiag, pdiag_t, ep_now, ep_ok = [], [0], [0], {}                               # --perc_diag rows; step counter within the episode
+
+    def geo_seen(s_, p, tol):
+        """is point p seen from s_'s camera: nothing on the ray before it (within tol of p) -- arm, gripper, cube..."""
+        cpos = s_.d.cam_xpos[s_.cam]; v = np.asarray(p, float) - cpos; dist = float(np.linalg.norm(v))
+        gid = np.zeros(1, np.int32)
+        r = mujoco.mj_ray(s_.m, s_.d, cpos, v / dist, None, 1, -1, gid)
+        return int(r < 0 or r > dist - tol)
 
     def tape_filter(q_new):
         """the place target never moves: same gate as the cube (--cube_gate_mm), for the whole episode -- the arm
@@ -515,6 +528,16 @@ def main():
                 toks.append(xyz_tokens(torch.tensor(xyz_now[key], dtype=torch.float32, device=DEV),
                                        torch.tensor(v, device=DEV), cfg["n_freq"]))
                 vis.append(v)
+            if args.perc_diag:
+                true_ = {"cube": d.xpos[obj].copy(), "tape": np.asarray(sc.tape.pos(d), float)}
+                for k, key in enumerate(("cube", "tape")):
+                    tol = OBJECT_HALF_SIZE * 1.5 if key == "cube" else 0.012
+                    e_ = float(np.linalg.norm(po.xyz[k] - true_[key]) * 1000) if np.all(np.isfinite(po.xyz[k])) else np.nan
+                    pdiag.append((ep_now[0], pdiag_t[0], k, ("triangulated", "prior", "held", "rejected", "none").index(
+                        po.mode[k]) if po.mode[k] in ("triangulated", "prior", "held", "rejected", "none") else 4,
+                        float(po.vis[k]), float(conf[0, k]), float(conf[1, k]), geo_seen(sc, true_[key], tol),
+                        geo_seen(scB, true_[key], tol), e_, int(bool(gstate[0]))))
+                pdiag_t[0] += 1
         for k, key in enumerate(() if PERC[0] is not None else ("cube", "tape")):
             plane = (OBJECT_HALF_SIZE if not gstate[0] else None) if k == 0 else 0.0
             pr = xyz_now[key] if (k == 0 and gstate[0] and xyz_now[key] is not None) else None   # cube in the hand
@@ -846,7 +869,7 @@ def main():
             if PERC[0] is not None:
                 PERC[0].reset()
             gate.update(acc=None, cand=None, n=0, off=None, closed=False)
-            tgate.update(acc=None, cand=None, n=0); tape_dev[0] = 0.0
+            tgate.update(acc=None, cand=None, n=0); tape_dev[0] = 0.0; pdiag_t[0] = 0; ep_now[0] = ep
         if UR:
             arm.set_grip(False)
         else:
@@ -1039,7 +1062,7 @@ def main():
         ev["max_jump"] = float(getattr(arm, "max_jump", float("nan"))) if UR else float("nan")
         ev["n_fb"] = int(getattr(arm, "n_fallback", 0)) if UR else 0
         ev["rest_ok"] = bool(rest_ok)
-        res.append((lifted, err, ok, closes, ev))
+        res.append((lifted, err, ok, closes, ev)); ep_ok[ep] = bool(ok)
         f = lambda v, u="": "  -  " if v is None else (f"{v:5.1f}{u}" if isinstance(v, float) else f"{v}{u}")
         print(f"  ep{ep:2d}: {'SUCCESS' if ok else 'fail   '}  grasped={'yes' if lifted else 'no '}  "
               f"cube->place {err:6.1f} mm | TCP-cube at close {f(ev['close_err'], ' mm')} (xy {f(ev['close_xy'])}, "
@@ -1156,6 +1179,35 @@ def main():
         g_ = np.array(gstats)
         print(f"  generic control: TCP residual median {np.median(g_[:, 0]):.2f} mm (p99 {np.percentile(g_[:, 0], 99):.1f}), "
               f"min clearance {np.nanmin(g_[:, 1]):.0f} mm, {np.median(g_[:, 2]):.1f} ms/step")
+    if args.perc_diag and pdiag:
+        P = np.array(pdiag, float)          # ep, t, obj, mode, vis, confA, confB, geoA, geoB, err_mm, closed
+        fn = os.path.join(R, "logs", f"perc_diag_pp_{args.robot}_{args.posture}_s{args.seed}.npz")
+        np.savez(fn, rows=P, ok=np.array([ep_ok.get(i, False) for i in range(int(P[:, 0].max()) + 1)]),
+                 cols=np.array("ep t obj mode vis confA confB geoA geoB err_mm closed".split()))
+        MODES = ("2-view", "1-view", "held", "rejected", "none")
+        print(f"\n  [perception] {args.robot}: per object | geo = cameras that geometrically see the true point (ray cast "
+              f"incl. arm) | mode = what the estimator did | err = estimate vs true position")
+        for k, key in enumerate(("cube", "tape")):
+            Q = P[P[:, 2] == k]; g = Q[:, 7] + Q[:, 8]; e = Q[:, 9]
+            print(f"  {key}: steps {len(Q)} | geo seen by 2/1/0 cams {np.mean(g == 2):4.0%} {np.mean(g == 1):4.0%} "
+                  f"{np.mean(g == 0):4.0%} | err median {np.nanmedian(e):5.1f} p90 {np.nanpercentile(e, 90):5.1f} "
+                  f"p99 {np.nanpercentile(e, 99):6.1f} mm | steps > 20 mm {np.mean(e > 20):4.1%}")
+            for mi, mn in enumerate(MODES):
+                mk = Q[:, 3] == mi
+                if mk.any():
+                    print(f"    {mn:8s} {mk.mean():5.1%} of steps | err median {np.nanmedian(e[mk]):6.1f} p90 "
+                          f"{np.nanpercentile(e[mk], 90):6.1f} mm | geo 2/1/0 {np.mean(g[mk] == 2):4.0%} "
+                          f"{np.mean(g[mk] == 1):4.0%} {np.mean(g[mk] == 0):4.0%} | conf A/B {np.mean(Q[mk, 5]):.2f}/"
+                          f"{np.mean(Q[mk, 6]):.2f}")
+            big = e > 20
+            if big.any():
+                # where does a large error START: the mode of the first step of each run of > 20 mm steps
+                st = np.flatnonzero(big & ~np.r_[False, big[:-1] & (Q[1:, 0] == Q[:-1, 0])])
+                print(f"    errors > 20 mm start in: " + ", ".join(
+                    f"{mn} {np.mean(Q[st, 3] == mi):.0%}" for mi, mn in enumerate(MODES) if np.any(Q[st, 3] == mi))
+                    + f"  ({len(st)} runs; geo 2/1/0 at start {np.mean(g[st] == 2):.0%} {np.mean(g[st] == 1):.0%} "
+                      f"{np.mean(g[st] == 0):.0%})")
+        print(f"  rows -> {fn}")
     if UR:
         lo2, hi2 = wilson(ks, len(res) + n_skip)
         print(f"    {args.robot}: {n_skip} FR3 start poses had no elbow-up twin pose; counting them as failures: success "

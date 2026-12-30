@@ -1180,34 +1180,34 @@ def main():
         print(f"  generic control: TCP residual median {np.median(g_[:, 0]):.2f} mm (p99 {np.percentile(g_[:, 0], 99):.1f}), "
               f"min clearance {np.nanmin(g_[:, 1]):.0f} mm, {np.median(g_[:, 2]):.1f} ms/step")
     if args.perc_diag and pdiag:
-        P = np.array(pdiag, float)          # ep, t, obj, mode, vis, confA, confB, geoA, geoB, err_mm, closed
-        fn = os.path.join(R, "logs", f"perc_diag_pp_{args.robot}_{args.posture}_s{args.seed}.npz")
-        np.savez(fn, rows=P, ok=np.array([ep_ok.get(i, False) for i in range(int(P[:, 0].max()) + 1)]),
+        PD_ = np.array(pdiag, float)          # ep, t, obj, mode, vis, confA, confB, geoA, geoB, err_mm, closed
+        fn_ = os.path.join(R, "logs", f"perc_diag_pp_{args.robot}_{args.posture}_s{args.seed}.npz")
+        np.savez(fn_, rows=PD_, ok=np.array([ep_ok.get(i, False) for i in range(int(PD_[:, 0].max()) + 1)]),
                  cols=np.array("ep t obj mode vis confA confB geoA geoB err_mm closed".split()))
         MODES = ("2-view", "1-view", "held", "rejected", "none")
         print(f"\n  [perception] {args.robot}: per object | geo = cameras that geometrically see the true point (ray cast "
               f"incl. arm) | mode = what the estimator did | err = estimate vs true position")
         for k, key in enumerate(("cube", "tape")):
-            Q = P[P[:, 2] == k]; g = Q[:, 7] + Q[:, 8]; e = Q[:, 9]
-            print(f"  {key}: steps {len(Q)} | geo seen by 2/1/0 cams {np.mean(g == 2):4.0%} {np.mean(g == 1):4.0%} "
-                  f"{np.mean(g == 0):4.0%} | err median {np.nanmedian(e):5.1f} p90 {np.nanpercentile(e, 90):5.1f} "
-                  f"p99 {np.nanpercentile(e, 99):6.1f} mm | steps > 20 mm {np.mean(e > 20):4.1%}")
+            QD_ = PD_[PD_[:, 2] == k]; gv_ = QD_[:, 7] + QD_[:, 8]; er_ = QD_[:, 9]
+            print(f"  {key}: steps {len(QD_)} | geo seen by 2/1/0 cams {np.mean(gv_ == 2):4.0%} {np.mean(gv_ == 1):4.0%} "
+                  f"{np.mean(gv_ == 0):4.0%} | err median {np.nanmedian(er_):5.1f} p90 {np.nanpercentile(er_, 90):5.1f} "
+                  f"p99 {np.nanpercentile(er_, 99):6.1f} mm | steps > 20 mm {np.mean(er_ > 20):4.1%}")
             for mi, mn in enumerate(MODES):
-                mk = Q[:, 3] == mi
-                if mk.any():
-                    print(f"    {mn:8s} {mk.mean():5.1%} of steps | err median {np.nanmedian(e[mk]):6.1f} p90 "
-                          f"{np.nanpercentile(e[mk], 90):6.1f} mm | geo 2/1/0 {np.mean(g[mk] == 2):4.0%} "
-                          f"{np.mean(g[mk] == 1):4.0%} {np.mean(g[mk] == 0):4.0%} | conf A/B {np.mean(Q[mk, 5]):.2f}/"
-                          f"{np.mean(Q[mk, 6]):.2f}")
-            big = e > 20
-            if big.any():
+                mk_ = QD_[:, 3] == mi
+                if mk_.any():
+                    print(f"    {mn:8s} {mk_.mean():5.1%} of steps | err median {np.nanmedian(er_[mk_]):6.1f} p90 "
+                          f"{np.nanpercentile(er_[mk_], 90):6.1f} mm | geo 2/1/0 {np.mean(gv_[mk_] == 2):4.0%} "
+                          f"{np.mean(gv_[mk_] == 1):4.0%} {np.mean(gv_[mk_] == 0):4.0%} | conf A/B {np.mean(QD_[mk_, 5]):.2f}/"
+                          f"{np.mean(QD_[mk_, 6]):.2f}")
+            big_ = er_ > 20
+            if big_.any():
                 # where does a large error START: the mode of the first step of each run of > 20 mm steps
-                st = np.flatnonzero(big & ~np.r_[False, big[:-1] & (Q[1:, 0] == Q[:-1, 0])])
+                st_ = np.flatnonzero(big_ & ~np.r_[False, big_[:-1] & (QD_[1:, 0] == QD_[:-1, 0])])
                 print(f"    errors > 20 mm start in: " + ", ".join(
-                    f"{mn} {np.mean(Q[st, 3] == mi):.0%}" for mi, mn in enumerate(MODES) if np.any(Q[st, 3] == mi))
-                    + f"  ({len(st)} runs; geo 2/1/0 at start {np.mean(g[st] == 2):.0%} {np.mean(g[st] == 1):.0%} "
-                      f"{np.mean(g[st] == 0):.0%})")
-        print(f"  rows -> {fn}")
+                    f"{mn} {np.mean(QD_[st_, 3] == mi):.0%}" for mi, mn in enumerate(MODES) if np.any(QD_[st_, 3] == mi))
+                    + f"  ({len(st_)} runs; geo 2/1/0 at start {np.mean(gv_[st_] == 2):.0%} {np.mean(gv_[st_] == 1):.0%} "
+                      f"{np.mean(gv_[st_] == 0):.0%})")
+        print(f"  rows -> {fn_}")
     if UR:
         lo2, hi2 = wilson(ks, len(res) + n_skip)
         print(f"    {args.robot}: {n_skip} FR3 start poses had no elbow-up twin pose; counting them as failures: success "

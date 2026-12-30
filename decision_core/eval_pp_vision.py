@@ -536,7 +536,8 @@ def main():
                     pdiag.append((ep_now[0], pdiag_t[0], k, ("triangulated", "prior", "held", "rejected", "none").index(
                         po.mode[k]) if po.mode[k] in ("triangulated", "prior", "held", "rejected", "none") else 4,
                         float(po.vis[k]), float(conf[0, k]), float(conf[1, k]), geo_seen(sc, true_[key], tol),
-                        geo_seen(scB, true_[key], tol), e_, int(bool(gstate[0]))))
+                        geo_seen(scB, true_[key], tol), e_, int(bool(gstate[0])), *np.asarray(po.xyz[k], float),
+                        *np.asarray(true_[key], float)))
                 pdiag_t[0] += 1
         for k, key in enumerate(() if PERC[0] is not None else ("cube", "tape")):
             plane = (OBJECT_HALF_SIZE if not gstate[0] else None) if k == 0 else 0.0
@@ -1183,7 +1184,7 @@ def main():
         PD_ = np.array(pdiag, float)          # ep, t, obj, mode, vis, confA, confB, geoA, geoB, err_mm, closed
         fn_ = os.path.join(R, "logs", f"perc_diag_pp_{args.robot}_{args.posture}_s{args.seed}.npz")
         np.savez(fn_, rows=PD_, ok=np.array([ep_ok.get(i, False) for i in range(int(PD_[:, 0].max()) + 1)]),
-                 cols=np.array("ep t obj mode vis confA confB geoA geoB err_mm closed".split()))
+                 cols=np.array("ep t obj mode vis confA confB geoA geoB err_mm closed ex ey ez tx ty tz".split()))
         MODES = ("2-view", "1-view", "held", "rejected", "none")
         print(f"\n  [perception] {args.robot}: per object | geo = cameras that geometrically see the true point (ray cast "
               f"incl. arm) | mode = what the estimator did | err = estimate vs true position")
@@ -1207,6 +1208,15 @@ def main():
                     f"{mn} {np.mean(QD_[st_, 3] == mi):.0%}" for mi, mn in enumerate(MODES) if np.any(QD_[st_, 3] == mi))
                     + f"  ({len(st_)} runs; geo 2/1/0 at start {np.mean(gv_[st_] == 2):.0%} {np.mean(gv_[st_] == 1):.0%} "
                       f"{np.mean(gv_[st_] == 0):.0%})")
+        # identity check: is a wrong estimate of one object sitting on the OTHER object (data association error)?
+        C_, T_ = PD_[PD_[:, 2] == 0], PD_[PD_[:, 2] == 1]
+        for a_, b_, na, nb in ((T_, C_, "tape", "cube"), (C_, T_, "cube", "tape")):
+            bg = a_[:, 9] > 20
+            if bg.any():
+                d_est = 1000 * np.linalg.norm(a_[bg, 11:14] - b_[bg, 14:17], axis=1)   # estimate of a vs TRUE b
+                print(f"  {na} errors > 20 mm ({bg.sum()} steps): distance of the {na} estimate to the true {nb} median "
+                      f"{np.median(d_est):.0f} mm, < 30 mm in {np.mean(d_est < 30):.0%} of them | estimate height "
+                      f"median {1000 * np.median(a_[bg, 13]):.0f} mm (true {na} {1000 * np.median(a_[bg, 16]):.0f} mm)")
         print(f"  rows -> {fn_}")
     if UR:
         lo2, hi2 = wilson(ks, len(res) + n_skip)

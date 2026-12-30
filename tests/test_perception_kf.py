@@ -83,6 +83,15 @@ def main():
     x = run(kf, seq + [(uv, c)] * 3)
     e = np.linalg.norm(x[-1] - C0) * 1000
     print(f"4 one view 100 px off (3 steps):  kf  err {e:5.1f} mm"); ok &= e < 5
+    # 5 ONE informative view, biased by 30 px for 50 steps (the other view's confidence too low to be used)
+    seq = [det(C0, [0.82, 0.82]) for _ in range(20)]
+    for _ in range(50):
+        uv, c = det(C0, [0.78, 0.6]); uv[0, 0] += [30.0, 0.0]; seq.append((uv, c))
+    kf2 = Perception(["o"], 2, 0.3, filt="kf2", calib=path)
+    for name, per in (("kf", kf), ("kf2", kf2)):
+        e = np.linalg.norm(run(per, seq) - C0, axis=1).max() * 1000
+        print(f"5 one biased informative view:    {name:3s} max err {e:5.1f} mm")
+    ok &= np.linalg.norm(run(kf2, seq) - C0, axis=1).max() < 0.005
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

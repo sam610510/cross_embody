@@ -12,6 +12,8 @@ import sys
 
 import numpy as np
 
+FILTS = ("none", "kf", "kf2")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ce  # noqa: E402,F401
 from ce.datatypes import Camera, Detections  # noqa: E402
@@ -44,7 +46,7 @@ def main():
             V, F = uv.shape[1], len(uv)
             cams = [Camera(z["cam_K"][k], z["cam_pos"][k], z["cam_xmat"][k]) for k in range(V)]
             T = truth(z, names, F)
-            for filt in ("none", "kf"):
+            for filt in FILTS:
                 P = Perception(names, V, 0.3, filt=filt)
                 for i in range(F):
                     o = P(Detections(uv[i], conf[i]), cams)
@@ -54,7 +56,7 @@ def main():
                             E.setdefault((filt, n), []).append(np.linalg.norm(o.xyz[k] - tr[i]) * 1000)
     print("estimate vs true position, every frame [mm]")
     for n in sorted({k[1] for k in E}):
-        for filt in ("none", "kf"):
+        for filt in FILTS:
             e = np.array(E.get((filt, n), []))
             if len(e):
                 print(f"  {n:7s} {filt:4s} frames {len(e):7d} | median {np.median(e):5.1f}  p90 {np.percentile(e, 90):6.1f}  "

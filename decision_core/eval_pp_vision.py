@@ -82,7 +82,7 @@ ap.add_argument("--r_link", default="0.06", help="generic control: arm link radi
                 "the arm model's collision geometry), or 'spheres' (collision spheres per link; ce/link_radius.py)")
 ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy",
                 help="legacy: plane / in-hand rules; taskfree: ce.Perception (no task rules) -- cores trained on tokens_tf")
-ap.add_argument("--perc_filt", choices=["none", "kf"], default="none",
+ap.add_argument("--perc_filt", choices=["none", "kf", "kf2"], default="none",
                 help="task-free perception: kf = per-object Kalman filter, confidence-calibrated view noise "
                      "(ce/conf_calib.json from scripts/calib_conf.py) -- the core should be trained on tokens made the same way")
 ap.add_argument("--perc_diag", action="store_true",

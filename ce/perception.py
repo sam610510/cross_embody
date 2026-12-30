@@ -19,6 +19,9 @@ FILTERED variant (filt="kf", the journal model): one Kalman filter per object, s
                    by q^2 per step, so a moved object is re-acquired once its uncertainty covers the new position
   start            first two informative views that agree (reprojection <= max_px) -> triangulated, P from their noise
   q                99th percentile of the object speed per step in the training data (scripts/calib_conf.py)
+  filt="kf2"       an estimate moves only when TWO informative views agree (both pass the gate): one view cannot
+                   reveal its own bias (no second ray to cross-check), so it never moves an estimate; the estimate is
+                   held and its uncertainty grows until two views confirm a position again
 There is no table height, no drawer, no "object in the hand" rule: when an object is hidden, the core sees
 visibility 0 and its own TCP history and has to learn what happens (e.g. a grasped object moves with the hand).
 
@@ -54,7 +57,7 @@ class Perception:
         self.single_gate = max_jump if single_gate is None else single_gate
         self.single_min_conf = min_conf if single_min_conf is None else single_min_conf
         self.filt = filt
-        if filt == "kf":
+        if filt in ("kf", "kf2"):
             import json, os
             path = calib or os.path.join(os.path.dirname(os.path.abspath(__file__)), "conf_calib.json")
             cal = json.load(open(path))
@@ -99,7 +102,8 @@ class Perception:
                 return None, {"views": [], "err": None, "mode": "none"}
             self.P[k] = np.eye(3) * max(s3) ** 2
             return q_, info
-        x = np.array(x, float); P = self.P[k] + np.eye(3) * self.q ** 2
+        x0 = np.array(x, float); P0 = self.P[k] + np.eye(3) * self.q ** 2
+        x, P = x0.copy(), P0.copy()
         acc, rej = [], 0
         for i in use:
             o, d = ray(uv2[i], *cams[i])
@@ -116,6 +120,8 @@ class Perception:
             G = P @ B.T @ np.linalg.inv(S)
             x = x + G @ nu; P = (np.eye(3) - G @ B) @ P; P = 0.5 * (P + P.T)
             acc.append(i)
+        if self.filt == "kf2" and len(acc) < 2:                   # not confirmed by two views: no update
+            x, P, rej, acc = x0, P0, rej + len(acc), []
         self.P[k] = P
         if acc:
             return x, {"views": acc, "err": None, "mode": "triangulated" if len(acc) >= 2 else "prior"}
@@ -131,7 +137,7 @@ class Perception:
         return self.sigma_px(c) * r / float(cam[0][0, 0])
 
     def _locate(self, k, uv2, c2, cams, ctx):
-        if self.filt == "kf" and self.prior is None:
+        if self.filt in ("kf", "kf2") and self.prior is None:
             return self._locate_kf(k, uv2, c2, cams)
         last = self.last[k]
         if self.prior is not None:                                    # legacy check only

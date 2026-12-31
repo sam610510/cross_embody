@@ -96,6 +96,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dirs", nargs="+", default=["logs/eval_tf10"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[1, 3, 4])
+    ap.add_argument("--main", default="", help="directory name of the main run (default: the first of --dirs)")
     a = ap.parse_args()
     data = {os.path.basename(d.rstrip("/")): load(d, a.seeds) for d in a.dirs}
     tasks = ["pp", "drawer"]; arms = ["fr3", "ur5e_menagerie", "kuka_iiwa14"]
@@ -111,8 +112,15 @@ def main():
                         print(f"  {name:18s} {t:6s} {arm:15s} {post:4s}  {k:3d}/{n:3d} = {100 * k / n:5.1f}%  "
                               f"[{lo:4.0f}-{hi:3.0f}]   per seed {' / '.join(per)}")
     print("\n2. paired McNemar (exact): A-only vs B-only successes, p")
-    main_ = data.get("eval_tf10", next(iter(data.values())))
-    tests = [("none vs head (main)", main_, "none", main_, "head")]
+    names = list(data)
+    mname = a.main or names[0]
+    main_ = data[mname]
+    print(f"   (main = {mname})")
+    tests = [(f"none vs head ({mname})", main_, "none", main_, "head")]
+    for other in names:                                     # main vs every other run, same posture, same episodes
+        if other != mname and other not in ("eval_tf10_full", "eval_tf10_legacy"):
+            for post in ("none", "head"):
+                tests.append((f"{mname} vs {other} ({post})", main_, post, data[other], post))
     if "eval_tf10_full" in data:
         tests.append(("head project vs head full", main_, "head", data["eval_tf10_full"], "head"))
     if "eval_tf10_legacy" in data:
@@ -122,17 +130,18 @@ def main():
             for arm in arms:
                 b, c, n = paired(RA, ka, RB, kb, t, arm, a.seeds)
                 if n:
-                    print(f"  {label:28s} {t:6s} {arm:15s}  n={n:3d}  A-only {b:2d}  B-only {c:2d}  p={mcnemar(b, c):.3f}")
-    print("\n3. failure causes (main, posture none, pooled)")
-    for t in tasks:
-        for arm in arms:
-            cc = Counter()
-            for s in a.seeds:
-                x = main_.get((t, arm, "none", s))
-                if x and x[1]:
-                    cc.update({k: v for k, v in x[1].items() if k != "ok"})
-            if cc:
-                print(f"  {t:6s} {arm:15s} " + ", ".join(f"{k} {v}" for k, v in cc.most_common()))
+                    print(f"  {label:34s} {t:6s} {arm:15s}  n={n:3d}  A-only {b:2d}  B-only {c:2d}  p={mcnemar(b, c):.3f}")
+    print(f"\n3. failure causes (posture none, pooled)")
+    for name, R in data.items():
+        for t in tasks:
+            for arm in arms:
+                cc = Counter()
+                for s in a.seeds:
+                    x = R.get((t, arm, "none", s))
+                    if x and x[1]:
+                        cc.update({k: v for k, v in x[1].items() if k != "ok"})
+                if cc:
+                    print(f"  {name:18s} {t:6s} {arm:15s} " + ", ".join(f"{k} {v}" for k, v in cc.most_common()))
 
 
 if __name__ == "__main__":

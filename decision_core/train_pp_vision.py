@@ -509,6 +509,7 @@ def main():
         if args.select == "last" or score < best * 0.995:
             best, since = score, 0
             torch.save({"state_dict": model.state_dict(), "epoch": ep, "val_loss": float(m[0]),
+                        "args": vars(args), "argv": " ".join(sys.argv),   # the exact training command (reproducibility)
                         "config": {"input": "vision_tokens", "t_history": TH, "oracle_kp": args.oracle_kp, "n_layers": args.n_layers,
                                    "n_heads": args.n_heads, "chunk": K, "dec_layers": args.dec_layers,
                                    "causal": args.history_attn == "causal", "z_dim": tr.z_dim, "n_freq": args.n_freq,

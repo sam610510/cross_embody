@@ -24,6 +24,9 @@ FILTERED variant (filt="kf", the journal model): one Kalman filter per object, s
                    (the robot's own proprioception) instead of assuming it stays. Views still correct it (same gate,
                    same two-view rule); with no update the moved estimate is reported as mode "attached", visibility 0.
                    Same rule for every object (cube, handle, ...); attach_r = half the gripper opening the core uses.
+                   DETACH: attachment is only a hypothesis. If two informative views both reject the moved estimate
+                   (both outside the gate) and agree with each other, the object is not in the hand (it slipped or was
+                   never grasped): it is detached and re-triangulated from those two views.
   filt="kf2"       an estimate moves only when TWO informative views agree (both pass the gate): one view cannot
                    reveal its own bias (no second ray to cross-check), so it never moves an estimate; the estimate is
                    held and its uncertainty grows until two views confirm a position again
@@ -92,6 +95,7 @@ class Perception:
         self.yaw_last = None
         self.P = [None] * self.N               # filt="kf": covariance per object
         self.attached = [False] * self.N       # attach: object held by the gripper
+        self.n_detach = 0                      # attach: how often two views overruled the attachment
         self._tcp_prev, self._closed_prev, self._dtcp = None, False, np.zeros(3)
         if self.prior is not None:
             self.prior.reset()
@@ -131,6 +135,14 @@ class Perception:
             G = P @ B.T @ np.linalg.inv(S)
             x = x + G @ nu; P = (np.eye(3) - G @ B) @ P; P = 0.5 * (P + P.T)
             acc.append(i)
+        if self.attached[k] and rej >= 2 and not acc:             # two cameras agree it is NOT in the hand
+            q_, info = triangulate(uv2, c2, cams, min_w=self.min_conf, max_px=self.max_px)
+            if q_ is not None and len(info["views"]) >= 2:
+                s3 = [self._sigma3(q_, uv2[i], c2[i], cams[i]) for i in info["views"]]
+                if all(v is not None and v <= self.q for v in s3):
+                    self.attached[k] = False; self.n_detach += 1
+                    self.P[k] = np.eye(3) * max(s3) ** 2
+                    return q_, {"views": info["views"], "err": None, "mode": "triangulated"}
         if self.filt == "kf2" and len(acc) < 2:                   # not confirmed by two views: no update
             x, P, rej, acc = x0, P0, rej + len(acc), []
         self.P[k] = P

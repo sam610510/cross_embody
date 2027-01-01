@@ -39,6 +39,7 @@ def main():
                          "joints from the episode parquet); frames where an object was moved that way are stored with "
                          "its position and 0 views, flagged in 'attached'")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--dry_run", action="store_true", help="write nothing; only report (e.g. how often --attach detached)")
     a = ap.parse_args()
     src, dst = os.path.join(a.dataset, a.src), os.path.join(a.dataset, a.out)
     files = sorted(glob.glob(os.path.join(src, "ep_*.npz")))
@@ -55,10 +56,10 @@ def main():
         def fk_tcp(q):
             with torch.no_grad():
                 return fk.forward(torch.tensor(q, dtype=torch.float32))[:, :3].numpy().astype(float)
-    t0, n, errs = time.time(), 0, []
+    t0, n, errs, n_det = time.time(), 0, [], 0
     for f in files:
         out = os.path.join(dst, os.path.basename(f))
-        if os.path.exists(out) and not a.overwrite:
+        if os.path.exists(out) and not a.overwrite and not a.dry_run:
             continue
         z = dict(np.load(f, allow_pickle=True))
         names = [str(x) for x in z["objs"]] if "objs" in z else ["cube", "tape"]
@@ -97,6 +98,10 @@ def main():
             att[i] = np.array([m == "attached" for m in o.mode])
             xyz[i][att[i]] = o.xyz[att[i]]                   # moved with the hand: position, 0 views
             nv[i] = np.where(fresh, np.round(o.vis * V), 0)
+        n_det += getattr(P, "n_detach", 0)
+        if a.dry_run:
+            n += 1
+            continue
         if a.attach:
             z.update(attached=att)
         z.update(xyz=xyz, nviews=nv, reproj=np.full(nv.shape, np.nan, np.float32), perception=f"ce.taskfree.{a.single}" + ("." + a.filt if a.filt != "none" else "")
@@ -109,7 +114,8 @@ def main():
             if ok.any():
                 errs.append(np.median(np.linalg.norm(xyz[ok, k] - z["cube_pos"][ok], axis=1)) * 1000)
         n += 1
-    print(f"{dst}: {n} episodes re-tokenised ({a.single}) in {time.time() - t0:.0f} s"
+    print(f"{dst}: {n} episodes re-tokenised ({a.single}){' [dry run]' if a.dry_run else ''} in {time.time() - t0:.0f} s"
+          + (f", detached {n_det}x" if a.attach else "")
           + (f", cube error median of medians {np.median(errs):.1f} mm" if errs else ""))
 
 

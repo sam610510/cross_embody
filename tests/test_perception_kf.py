@@ -115,6 +115,24 @@ def main():
         eb = max(np.linalg.norm(X[t, 1] - P_[t][1]) for t in range(80)) * 1000
         print(f"6 carried, one usable view:       {name:10s} grasped max err {ea:5.1f} mm | other object {eb:4.1f} mm")
     ok &= ea < 5 and eb < 2
+    # 7 grasped, carried, then SLIPS out at t=40 and lies on the table (both cameras see it); gripper stays closed
+    seq, P_ = [], []
+    for t in range(80):
+        tcp = C0 - off + (np.array([0.002 * (t - 20), 0, 0.005 * (t - 20)]) if t >= 20 else 0)   # lifted 10 cm by t=40
+        cube = tcp + off if t < 40 else drop
+        if t == 39:
+            drop = np.array([tcp[0] + off[0], tcp[1] + off[1], C0[2]])
+            cube = tcp + off
+        uv1, c1 = det(cube, [0.82, 0.82])                     # seen by both cameras the whole time (tight estimate)
+        uv2, c2 = det(other, [0.82, 0.82])
+        seq.append((np.concatenate([uv1, uv2], 1), np.concatenate([c1, c2], 1), t >= 15, tcp)); P_.append(cube.copy())
+    per = Perception(["a", "b"], 2, 0.3, filt="kf2", calib=path, attach=True)
+    X = run2(per, seq)
+    rec = next((t for t in range(40, 80) if np.linalg.norm(X[t, 0] - P_[t]) < 0.005), None)
+    ef = max(np.linalg.norm(X[t, 0] - P_[t]) for t in range(60, 80)) * 1000
+    print(f"7 slipped out at t=40 (gripper still closed): detached {per.n_detach}x, back on the object at t={rec}, "
+          f"err after t=60 {ef:4.1f} mm")
+    ok &= per.n_detach >= 1 and rec is not None and rec <= 42 and ef < 5
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

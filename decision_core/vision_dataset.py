@@ -292,7 +292,8 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
             if oracle:                 # perfect perception: true positions, always seen
                 xyz = np.stack([d["cube_pos"], np.repeat(d["place_pos"][None], len(df), 0)], 1).astype(np.float32)
                 nv = np.full_like(nv, 2.0)
-            ok_c = (nv[:, 0] > 0) & np.isfinite(xyz[:, 0]).all(-1)
+            att = d["attached"] if "attached" in d else np.zeros(nv.shape, bool)   # moved with the hand (0 views)
+            ok_c = ((nv[:, 0] > 0) | att[:, 0]) & np.isfinite(xyz[:, 0]).all(-1)
             cube, fresh = hold_last_valid_xyz(np.nan_to_num(xyz[:, 0]), ok_c)
             vis_c = np.where(fresh, nv[:, 0] / 2.0, 0.0).astype(np.float32)        # 1 = both cameras, 0 = held
             ok_t = (nv[:, 1] > 0) & np.isfinite(xyz[:, 1]).all(-1)
@@ -346,11 +347,13 @@ class VisionCoreDataset(dcd.DecisionCoreDataset):
             ix = [names.index(o) for o in self.objs]
             true = np.stack([np.stack(df[OBJ_COLS[o]].values) for o in self.objs], 1).astype(np.float32)  # (F,N,3)
             xyz = d["xyz"][:, ix].astype(np.float32); nv = d["nviews"][:, ix].astype(np.float32)
+            att = (d["attached"][:, ix] if "attached" in d else np.zeros((F_, N), bool))  # moved with the hand
             if oracle:
                 xyz, nv = true.copy(), np.full((F_, N), 2.0, np.float32)
+                att = np.zeros((F_, N), bool)
             pos = np.zeros((F_, N, 3), np.float32); vis = np.zeros((F_, N), np.float32)
             for i in range(N):
-                ok = (nv[:, i] > 0) & np.isfinite(xyz[:, i]).all(-1)
+                ok = ((nv[:, i] > 0) | att[:, i]) & np.isfinite(xyz[:, i]).all(-1)
                 held, fresh = hold_last_valid_xyz(np.nan_to_num(xyz[:, i]), ok)
                 first = int(np.flatnonzero(ok)[0]) if ok.any() else F_
                 held[:first] = XYZ_C                         # not seen yet: no position (no look into the future)

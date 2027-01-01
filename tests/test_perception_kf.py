@@ -92,6 +92,29 @@ def main():
         e = np.linalg.norm(run(per, seq) - C0, axis=1).max() * 1000
         print(f"5 one biased informative view:    {name:3s} max err {e:5.1f} mm")
     ok &= np.linalg.norm(run(kf2, seq) - C0, axis=1).max() < 0.005
+    # 6 GRASPED object carried 15 cm while only ONE view has a usable detection (kf2 alone would hold it);
+    #   a second object 20 cm away must not move
+    def run2(per, seq):
+        per.reset(); out = []
+        for uv, c, cl, tcp in seq:
+            out.append(per(Detections(uv, c), CAMS, closed=cl, tcp=tcp).xyz.copy())
+        return np.array(out)
+    off = np.array([0.004, -0.003, -0.012])                     # cube centre vs TCP in the hand
+    other = C0 + np.array([0.0, -0.20, 0.0])
+    seq, P_ = [], []
+    for t in range(80):
+        tcp = C0 - off + (np.array([0.0, 0.0, 0.0015 * (t - 20)]) + np.array([0.0015 * (t - 20), 0, 0]) if t >= 20 else 0)
+        cube = tcp + off
+        uv1, c1 = det(cube, [0.82, 0.82] if t < 20 else [0.82, 0.5])   # carried: camera B unusable
+        uv2, c2 = det(other, [0.82, 0.82])
+        seq.append((np.concatenate([uv1, uv2], 1), np.concatenate([c1, c2], 1), t >= 15, tcp)); P_.append((cube, other))
+    for name, per in (("kf2", Perception(["a", "b"], 2, 0.3, filt="kf2", calib=path)),
+                      ("kf2+attach", Perception(["a", "b"], 2, 0.3, filt="kf2", calib=path, attach=True))):
+        X = run2(per, seq)
+        ea = max(np.linalg.norm(X[t, 0] - P_[t][0]) for t in range(80)) * 1000
+        eb = max(np.linalg.norm(X[t, 1] - P_[t][1]) for t in range(80)) * 1000
+        print(f"6 carried, one usable view:       {name:10s} grasped max err {ea:5.1f} mm | other object {eb:4.1f} mm")
+    ok &= ea < 5 and eb < 2
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

@@ -34,6 +34,10 @@ def main():
     ap.add_argument("--single", default="ray", choices=["ray", "hold"])
     ap.add_argument("--min_conf", type=float, default=0.3)
     ap.add_argument("--filt", default="none", choices=["none", "kf", "kf2"], help="kf / kf2: per-object Kalman filter (ce/conf_calib.json)")
+    ap.add_argument("--attach", action="store_true",
+                    help="with --filt kf/kf2: grasped objects move with the TCP (gripper_closed + FK of the recorded "
+                         "joints from the episode parquet); frames where an object was moved that way are stored with "
+                         "its position and 0 views, flagged in 'attached'")
     ap.add_argument("--overwrite", action="store_true")
     a = ap.parse_args()
     src, dst = os.path.join(a.dataset, a.src), os.path.join(a.dataset, a.out)
@@ -41,6 +45,16 @@ def main():
     if not files:
         raise SystemExit(f"no ep_*.npz in {src}")
     os.makedirs(dst, exist_ok=True)
+    fk_tcp = None
+    if a.attach:
+        import pandas as pd
+        import torch
+        from fk_encoder.fk_encoder import FKEncoder
+        fk = FKEncoder("fr3", os.path.join(ce.ROOT, "configs", "robots.yaml"), project_root=ce.ROOT, device="cpu")
+
+        def fk_tcp(q):
+            with torch.no_grad():
+                return fk.forward(torch.tensor(q, dtype=torch.float32))[:, :3].numpy().astype(float)
     t0, n, errs = time.time(), 0, []
     for f in files:
         out = os.path.join(dst, os.path.basename(f))
@@ -51,8 +65,17 @@ def main():
         uv, conf = z["uv"].astype(float), z["conf"].astype(float)
         V = uv.shape[1]
         cams = [Camera(z["cam_K"][k], z["cam_pos"][k], z["cam_xmat"][k]) for k in range(V)]
-        P = Perception(names, V, a.min_conf, single=a.single, filt=a.filt)
+        P = Perception(names, V, a.min_conf, single=a.single, filt=a.filt, attach=a.attach)
         F = len(uv)
+        closed_ep = tcp_ep = None
+        if a.attach:
+            e = int(os.path.basename(f)[3:9])
+            df = pd.read_parquet(os.path.join(a.dataset, "data", "chunk-000", f"episode_{e:06d}.parquet"))
+            if len(df) != F:
+                raise SystemExit(f"{f}: {F} frames but {len(df)} parquet rows")
+            closed_ep = df["gripper_closed"].values > 0.5
+            tcp_ep = fk_tcp(np.stack(df["observation.state"].values)[:, :7])
+        att = np.zeros((F, len(names)), bool)
         xyz = np.full((F, len(names), 3), np.nan, np.float32); nv = np.zeros((F, len(names)), np.int8)
         pf = np.asarray(z.get("pair_frames", np.zeros(0)), int)
         pair_at = {int(i): k for k, i in enumerate(pf)}
@@ -62,15 +85,22 @@ def main():
         for i in range(F):
             if has_pairs and i in pair_at:                   # same perception state as the main frame i
                 Q = copy.deepcopy(P)
-                op = Q(Detections(z["uv_pair"][pair_at[i]].astype(float), z["conf_pair"][pair_at[i]].astype(float)), cams)
+                op = Q(Detections(z["uv_pair"][pair_at[i]].astype(float), z["conf_pair"][pair_at[i]].astype(float)), cams,
+                       closed=bool(closed_ep[i]) if a.attach else False, tcp=tcp_ep[i] if a.attach else None)
                 fresh = np.array([m in ("triangulated", "prior") for m in op.mode])
                 xyzp[pair_at[i]][fresh] = op.xyz[fresh]
                 nvp[pair_at[i]] = np.where(fresh, np.round(op.vis * V), 0)
-            o = P(Detections(uv[i], conf[i]), cams)
+            o = P(Detections(uv[i], conf[i]), cams, closed=bool(closed_ep[i]) if a.attach else False,
+                  tcp=tcp_ep[i] if a.attach else None)
             fresh = np.array([m in ("triangulated", "prior") for m in o.mode])
             xyz[i][fresh] = o.xyz[fresh]                     # unseen: nan / 0 views (the dataset holds the last one)
+            att[i] = np.array([m == "attached" for m in o.mode])
+            xyz[i][att[i]] = o.xyz[att[i]]                   # moved with the hand: position, 0 views
             nv[i] = np.where(fresh, np.round(o.vis * V), 0)
-        z.update(xyz=xyz, nviews=nv, reproj=np.full(nv.shape, np.nan, np.float32), perception=f"ce.taskfree.{a.single}" + ("." + a.filt if a.filt != "none" else ""))
+        if a.attach:
+            z.update(attached=att)
+        z.update(xyz=xyz, nviews=nv, reproj=np.full(nv.shape, np.nan, np.float32), perception=f"ce.taskfree.{a.single}" + ("." + a.filt if a.filt != "none" else "")
+                 + (".attach" if a.attach else ""))
         if has_pairs:
             z.update(xyz_pair=xyzp, nviews_pair=nvp)
         np.savez(out, **z)

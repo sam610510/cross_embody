@@ -123,6 +123,8 @@ ap.add_argument("--start_src", choices=["head", "fr3"], default="head",
                 help="start-branch hint: head = the core's posture head; fr3 = the FR3 start posture of the episode (no "
                      "posture head needed -- as eval_pp_vision.py). With --posture none: only the start uses it")
 ap.add_argument("--replay_start", type=int, default=0, help="--replay: first expert episode (e.g. to trace one)")
+ap.add_argument("--perc_attach", action="store_true",
+                help="with --perc_filt kf/kf2: a grasped object moves with the TCP in the filter's prediction step")
 ap.add_argument("--perc_filt", choices=["none", "kf", "kf2"], default="none",
                 help="task-free perception: kf = per-object Kalman filter, confidence-calibrated view noise")
 ap.add_argument("--perc_diag", action="store_true",
@@ -491,7 +493,8 @@ def main():
     if args.perception == "taskfree" and use_cams:
         from ce.perception import Perception
         from ce.datatypes import Detections
-        PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube", filt=args.perc_filt)
+        PERC = Perception(ENC_OBJS, 2, args.min_conf, yaw_slot="cube", filt=args.perc_filt,
+                          attach=args.perc_attach)
         print(f"[perception] task-free ce.Perception over {ENC_OBJS} (no planes, no in-hand rule)")
     hx_loc = float(D["handle"][0])
     floor_z = float(D["origin"][2] + D["bottom_z"]) + HALF
@@ -741,11 +744,12 @@ def main():
                 uv, conf, yv, cams = perceive()
                 xyz, nv = {}, {}
                 if PERC is not None:                          # task-free perception (ce.Perception)
-                    po = PERC(Detections(uv, conf, yv), cams)
+                    po = PERC(Detections(uv, conf, yv), cams, closed=bool(closed), tcp=tcp)
                     for o in OBJS:
                         k = ENC_OBJS.index(o)
                         fresh = po.mode[k] in ("triangulated", "prior")
-                        xyz[o] = po.xyz[k] if fresh else None; nv[o] = int(round(po.vis[k] * 2)) if fresh else 0
+                        xyz[o] = po.xyz[k] if (fresh or po.mode[k] == "attached") else None
+                        nv[o] = int(round(po.vis[k] * 2)) if fresh else 0      # attached: position, visibility 0
                     yaw_obs = (np.nan, 0)
                     if "cube" in ENC_OBJS and po.extra.shape[1] >= 3:
                         ex = po.extra[ENC_OBJS.index("cube")]

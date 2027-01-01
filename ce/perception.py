@@ -19,6 +19,11 @@ FILTERED variant (filt="kf", the journal model): one Kalman filter per object, s
                    by q^2 per step, so a moved object is re-acquired once its uncertainty covers the new position
   start            first two informative views that agree (reprojection <= max_px) -> triangulated, P from their noise
   q                99th percentile of the object speed per step in the training data (scripts/calib_conf.py)
+  attach=True      a GRASPED object moves with the hand: when the gripper closes, every object whose estimate is within
+                   attach_r of the TCP is attached; while closed, its prediction step moves it by the TCP displacement
+                   (the robot's own proprioception) instead of assuming it stays. Views still correct it (same gate,
+                   same two-view rule); with no update the moved estimate is reported as mode "attached", visibility 0.
+                   Same rule for every object (cube, handle, ...); attach_r = half the gripper opening the core uses.
   filt="kf2"       an estimate moves only when TWO informative views agree (both pass the gate): one view cannot
                    reveal its own bias (no second ray to cross-check), so it never moves an estimate; the estimate is
                    held and its uncertainty grows until two views confirm a position again
@@ -45,7 +50,7 @@ class Perception:
     def __init__(self, names: List[str], n_cams: int = 2, min_conf: float = 0.3, max_px: float = 8.0,
                  max_jump: float = 0.03, yaw_slot: Optional[str] = None, prior=None, single: str = "ray",
                  single_gate: Optional[float] = None, single_min_conf: Optional[float] = None,
-                 filt: str = "none", calib: Optional[str] = None):
+                 filt: str = "none", calib: Optional[str] = None, attach: bool = False, attach_r: float = 0.04):
         """single: what one usable view does -- "ray" (point on its ray closest to the last estimate, if the ray
         passes within single_gate of it) or "hold" (no update: only two consistent views move an estimate)"""
         self.names = list(names)
@@ -57,6 +62,9 @@ class Perception:
         self.single_gate = max_jump if single_gate is None else single_gate
         self.single_min_conf = min_conf if single_min_conf is None else single_min_conf
         self.filt = filt
+        self.attach, self.attach_r = bool(attach), float(attach_r)
+        if self.attach and filt not in ("kf", "kf2"):
+            raise ValueError("attach needs filt kf / kf2")
         if filt in ("kf", "kf2"):
             import json, os
             path = calib or os.path.join(os.path.dirname(os.path.abspath(__file__)), "conf_calib.json")
@@ -83,6 +91,8 @@ class Perception:
         self.age = [0] * self.N               # steps since that estimate was made
         self.yaw_last = None
         self.P = [None] * self.N               # filt="kf": covariance per object
+        self.attached = [False] * self.N       # attach: object held by the gripper
+        self._tcp_prev, self._closed_prev, self._dtcp = None, False, np.zeros(3)
         if self.prior is not None:
             self.prior.reset()
 
@@ -102,7 +112,8 @@ class Perception:
                 return None, {"views": [], "err": None, "mode": "none"}
             self.P[k] = np.eye(3) * max(s3) ** 2
             return q_, info
-        x0 = np.array(x, float); P0 = self.P[k] + np.eye(3) * self.q ** 2
+        x0 = np.array(x, float) + (self._dtcp if self.attached[k] else 0.0)   # attached: moves with the hand
+        P0 = self.P[k] + np.eye(3) * self.q ** 2
         x, P = x0.copy(), P0.copy()
         acc, rej = [], 0
         for i in use:
@@ -125,6 +136,8 @@ class Perception:
         self.P[k] = P
         if acc:
             return x, {"views": acc, "err": None, "mode": "triangulated" if len(acc) >= 2 else "prior"}
+        if self.attached[k]:                                       # moved with the hand, no camera confirmation
+            return x, {"views": [], "err": None, "mode": "attached"}
         self.last[k] = x                                           # unchanged position, grown covariance
         return None, {"views": [], "err": None, "mode": "rejected" if rej else "held"}
 
@@ -162,17 +175,30 @@ class Perception:
 
     # ------------------------------------------------------------------ one step
     def __call__(self, det: Detections, cams: List[Camera], closed: bool = False, tcp=None) -> ObjectSet:
-        """det: encoder output of this step; cams: calibrated cameras. closed / tcp are only read by the legacy
-        prior (the task-free path does not use them)."""
+        """det: encoder output of this step; cams: calibrated cameras. closed / tcp: gripper state and TCP position
+        (the robot's own proprioception) -- read by attach=True and by the legacy prior."""
         cams_t = [c.tuple() if isinstance(c, Camera) else c for c in cams]
         ctx = dict(closed=closed, tcp=None if tcp is None else np.asarray(tcp, float))
+        if self.attach:
+            t_ = ctx["tcp"]
+            if t_ is None or not closed:
+                self.attached = [False] * self.N
+            elif not self._closed_prev:                            # gripper just closed: what is in the hand
+                self.attached = [self.last[k] is not None and float(np.linalg.norm(self.last[k] - t_)) < self.attach_r
+                                 for k in range(self.N)]
+            self._dtcp = (t_ - self._tcp_prev) if (t_ is not None and self._tcp_prev is not None) else np.zeros(3)
+            self._tcp_prev, self._closed_prev = t_, bool(closed)
         if self.prior is not None:
             self.prior.begin(self.last, ctx)
         xyz = np.zeros((self.N, 3)); vis = np.zeros(self.N, np.float32); mode = []
         for k in range(self.N):
             q, info = self._locate(k, det.uv[:, k], det.conf[:, k], cams_t, ctx)
             if q is not None and np.all(np.isfinite(q)):
-                self.last[k] = np.asarray(q, float); self.age[k] = 0
+                self.last[k] = np.asarray(q, float)
+                if info["mode"] == "attached":                     # position from the hand, not from a camera
+                    self.age[k] += 1
+                else:
+                    self.age[k] = 0
                 vis[k] = len(info["views"]) / float(self.V)
                 mode.append(info["mode"])
             else:

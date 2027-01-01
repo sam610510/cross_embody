@@ -85,6 +85,9 @@ ap.add_argument("--perception", choices=["legacy", "taskfree"], default="legacy"
 ap.add_argument("--perc_filt", choices=["none", "kf", "kf2"], default="none",
                 help="task-free perception: kf = per-object Kalman filter, confidence-calibrated view noise "
                      "(ce/conf_calib.json from scripts/calib_conf.py) -- the core should be trained on tokens made the same way")
+ap.add_argument("--perc_attach", action="store_true",
+                help="with --perc_filt kf/kf2: a grasped object moves with the TCP in the filter's prediction step "
+                     "(ce.Perception attach=True); the core should be trained on tokens made the same way")
 ap.add_argument("--perc_diag", action="store_true",
                 help="DIAGNOSTIC (task-free perception): every step, per object: perception mode (triangulated / prior = one "
                      "view / held / rejected), views used, encoder confidence and GEOMETRIC visibility per camera (ray cast "
@@ -255,7 +258,7 @@ def main():
         import ce  # noqa: F401
         from ce.perception import Perception
         from ce.datatypes import Detections
-        PERC[0] = Perception(["cube", "tape"], 2, 0.3, filt=args.perc_filt)
+        PERC[0] = Perception(["cube", "tape"], 2, 0.3, filt=args.perc_filt, attach=args.perc_attach)
         print("[perception] task-free ce.Perception (no planes, no in-hand rule)")
     if XYZ:
         print(f"[vision] coord xyz: cameras A {CAM_A} and B {CAM_B}, 960x540, triangulated; the 'kp err' numbers "
@@ -520,10 +523,11 @@ def main():
         conf = heatmap_conf(o["prob"]).cpu().numpy()                          # (cam, obj)
         toks, vis = [], []
         if PERC[0] is not None:                                # task-free perception (ce.Perception)
-            po = PERC[0](Detections(uv, conf), cams)
+            tcp_p = arm.tcp()[0] if (UR and CONTROL == "generic") else d.site_xpos[sc.ee].copy()
+            po = PERC[0](Detections(uv, conf), cams, closed=bool(gstate[0]), tcp=tcp_p)
             for k, key in enumerate(("cube", "tape")):
                 fresh = po.mode[k] in ("triangulated", "prior")
-                if fresh:
+                if fresh or po.mode[k] == "attached":          # attached: moved with the hand, visibility 0
                     xyz_now[key] = po.xyz[k]
                 elif xyz_now[key] is None:
                     xyz_now[key] = np.array([0.475, 0.025, OBJECT_HALF_SIZE])
@@ -536,8 +540,8 @@ def main():
                 for k, key in enumerate(("cube", "tape")):
                     tol = OBJECT_HALF_SIZE * 1.5 if key == "cube" else 0.012
                     e_ = float(np.linalg.norm(po.xyz[k] - true_[key]) * 1000) if np.all(np.isfinite(po.xyz[k])) else np.nan
-                    pdiag.append((ep_now[0], pdiag_t[0], k, ("triangulated", "prior", "held", "rejected", "none").index(
-                        po.mode[k]) if po.mode[k] in ("triangulated", "prior", "held", "rejected", "none") else 4,
+                    pdiag.append((ep_now[0], pdiag_t[0], k, ("triangulated", "prior", "held", "rejected", "none", "attached").index(
+                        po.mode[k]) if po.mode[k] in ("triangulated", "prior", "held", "rejected", "none", "attached") else 4,
                         float(po.vis[k]), float(conf[0, k]), float(conf[1, k]), geo_seen(sc, true_[key], tol),
                         geo_seen(scB, true_[key], tol), e_, int(bool(gstate[0])), *np.asarray(po.xyz[k], float),
                         *np.asarray(true_[key], float)))
@@ -1188,7 +1192,7 @@ def main():
         fn_ = os.path.join(R, "logs", f"perc_diag_pp_{args.robot}_{args.posture}_s{args.seed}.npz")
         np.savez(fn_, rows=PD_, ok=np.array([ep_ok.get(i, False) for i in range(int(PD_[:, 0].max()) + 1)]),
                  cols=np.array("ep t obj mode vis confA confB geoA geoB err_mm closed ex ey ez tx ty tz".split()))
-        MODES = ("2-view", "1-view", "held", "rejected", "none")
+        MODES = ("2-view", "1-view", "held", "rejected", "none", "attached")
         print(f"\n  [perception] {args.robot}: per object | geo = cameras that geometrically see the true point (ray cast "
               f"incl. arm) | mode = what the estimator did | err = estimate vs true position")
         for k, key in enumerate(("cube", "tape")):

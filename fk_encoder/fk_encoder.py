@@ -48,11 +48,14 @@ def build_mjcf_robot_spec(cfg, project_root=""):
             grip.delete(k)
         # the TCP: a fixed body where the gripper's TCP site is (found on the compiled gripper)
         gm = grip.compile()
-        sid = mujoco.mj_name2id(gm, mujoco.mjtObj.mjOBJ_SITE, g["tcp_site"])
-        if sid < 0:
-            raise KeyError(f"site '{g['tcp_site']}' not in {g['mjcf']}")
-        parent = mujoco.mj_id2name(gm, mujoco.mjtObj.mjOBJ_BODY, gm.site_bodyid[sid])
-        grip.body(parent).add_body(name="tcp", pos=gm.site_pos[sid].tolist(), quat=gm.site_quat[sid].tolist())
+        if "tcp_site" in g:
+            sid = mujoco.mj_name2id(gm, mujoco.mjtObj.mjOBJ_SITE, g["tcp_site"])
+            if sid < 0:
+                raise KeyError(f"site '{g['tcp_site']}' not in {g['mjcf']}")
+            parent = mujoco.mj_id2name(gm, mujoco.mjtObj.mjOBJ_BODY, gm.site_bodyid[sid])
+            grip.body(parent).add_body(name="tcp", pos=gm.site_pos[sid].tolist(), quat=gm.site_quat[sid].tolist())
+        else:                              # gripper file without a TCP site (Franka hand): body + offset from robots.yaml
+            grip.body(g["tcp_body"]).add_body(name="tcp", pos=list(g["tcp_pos"]), quat=list(g.get("tcp_quat", [1, 0, 0, 0])))
         # the gripper file sets its own solver options (impratio, cone); the arm's are kept on attach --
         # copy them over so attach() does not warn about the conflict every time the robot is built
         try:

@@ -46,6 +46,20 @@ kuka_iiwa14:
   ik_seed: [0.0, 0.785398, 0.0, -1.5708, 0.0, 0.0, 0.0]          # iiwa14.xml keyframe "home"
   branch_joints: [3, 5]                                          # joint4 (elbow) and joint6 (wrist) keep their sign
 
+# FR3 loaded like any new arm (same FR3 + Franka hand + TCP offset as the training scene), so that it runs
+# through the generic control layer (eval --robot fr3_gc --control generic); the beam task's B / B* on FR3
+fr3_gc:
+  mjcf: "{menagerie}/franka_fr3/fr3.xml"
+  gripper: {mjcf: "{menagerie}/franka_emika_panda/hand.xml", attach_site: attachment_site, tcp_body: hand, tcp_pos: [0, 0, 0.1034],
+            finger_bodies: [left_finger, right_finger], open_ctrl: high}
+  ee_rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]                  # same hand + TCP as the training FR3 (checked: 0 mm, identity)
+  vel_limits: [2.62, 2.62, 2.62, 2.62, 5.26, 4.18, 5.26]          # FR3 data sheet [rad/s]
+  tau_max: [87, 87, 87, 87, 12, 12, 12]                           # FR3 data sheet [Nm]
+  arm_dof: 7
+  key_links: {shoulder: fr3_link2, elbow: fr3_link4, wrist: fr3_link6, ee: tcp}
+  swivel_links: {shoulder: fr3_link2, elbow: fr3_link4, wrist: fr3_link6}
+  ik_seed: [0.0, 0.0, 0.0, -1.57079, 0.0, 1.57079, -0.7853]      # HOME_Q of the FR3 scripts
+
 # --- 模板:5轴机器人 (如 SO-100),待确认 DoF ---
 # so100:
 #   urdf: urdfs/so100/so100.urdf

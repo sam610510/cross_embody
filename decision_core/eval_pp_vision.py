@@ -93,7 +93,7 @@ ap.add_argument("--perc_diag", action="store_true",
                      "view / held / rejected), views used, encoder confidence and GEOMETRIC visibility per camera (ray cast "
                      "against the scene incl. the arm), estimation error vs the true position -> table at the end; rows "
                      "saved to logs/perc_diag_pp_<robot>_<posture>_s<seed>.npz")
-ap.add_argument("--gc_scene", choices=["table", "none", "base_plane"], default="table",
+ap.add_argument("--gc_scene", choices=["table", "none", "base_plane", "base_plane_beam"], default="table",
                 help="generic control: obstacles the control layer knows (the table top, or none)")
 ap.add_argument("--gc_vlim", type=float, default=1.0, help="generic control: velocity box factor (0 = off)")
 ap.add_argument("--gc_threads", type=int, default=2)
@@ -314,9 +314,17 @@ def main():
         if args.gc_scene == "table":
             gc_geoms = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")]
             gc_geoms = [x for x in gc_geoms if x >= 0]
-        if args.gc_scene == "base_plane":                 # z >= 0 in the base frame, no scene geoms
+        if args.gc_scene in ("base_plane", "base_plane_beam"):   # z >= 0 in the base frame, no scene geoms
             from ce.control import base_plane_scene
             gc.scene = base_plane_scene(); gc_geoms = []
+        if args.gc_scene == "base_plane_beam":            # PRIVILEGED (condition B*): the true beam is given as a box
+            bg_ = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "beam")
+            if bg_ < 0:
+                raise SystemExit("--gc_scene base_plane_beam needs TASK=beam")
+            gc.scene.set(np.concatenate([gc.scene.c.cpu().numpy(), m.geom_pos[bg_][None]]),
+                         np.concatenate([gc.scene.R.cpu().numpy(), np.eye(3)[None]]),
+                         np.concatenate([gc.scene.h.cpu().numpy(), m.geom_size[bg_][None]]))
+            gc.scene.names = list(gc.scene.names) + ["beam"]
         if gc_geoms:
             gc.scene.update_from_mujoco(m, d, gc_geoms)
         print(f"[control] generic ({args.robot}): scene model {args.gc_scene} {len(gc_geoms)} box(es), velocity box "
@@ -783,6 +791,22 @@ def main():
 
     m90 = lambda a: abs((a + 45.0) % 90.0 - 45.0) if np.isfinite(a) else np.nan   # cube is 90 deg symmetric
 
+    beam_g = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "beam")   # TASK=beam: arm-beam contacts are counted
+
+    def beam_contact():
+        """robot geom touching the beam this step: (depth mm, robot body name) or None"""
+        if beam_g < 0:
+            return None
+        best = None
+        for i in range(d.ncon):
+            c = d.contact[i]; a_, b_ = int(c.geom1), int(c.geom2)
+            if beam_g not in (a_, b_):
+                continue
+            o = b_ if a_ == beam_g else a_
+            if o in robot_g and (best is None or -c.dist > best[0]):
+                best = (-c.dist * 1000, mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[o]))
+        return best
+
     def bump_force():
         """largest normal force robot -> cube (gripper open) and robot -> table, this step [N]"""
         fc = ft = 0.0
@@ -918,6 +942,7 @@ def main():
         grip_closed, lifted, closes, frames = False, False, 0, []
         ev = {"t_close": None, "t_lift": None, "t_open": None, "close_err": None, "close_xy": None, "close_dz": None, "release_xy": None,
               "dropped": False, "set_down_off": False, "tape_kp": tape_err0, "cube_vis_min": float(vis0[0]), "bump_cube": 0.0, "bump_table": 0.0,
+              "beam_steps": 0, "beam_first": None, "beam_depth": 0.0,
               "collision": False, "kp_err": [], "kp_close": None,
               "yaw0": m90(cube_yaw_now() - pyaw_deg), "grip_rel_close": None, "yaw_close": None, "yaw_lift": None, "yaw_open": None}
         for step in range(args.steps):
@@ -1014,6 +1039,12 @@ def main():
                     _time.sleep(1.0 / (CONTROL_HZ * args.realtime))
             if ev["t_lift"] is None and not grip_closed:          # cube on the table: how far is the cube keypoint off?
                 ev["kp_err"].append(cube_err())
+            bc_ = beam_contact()
+            if bc_ is not None:
+                ev["beam_steps"] += 1
+                if ev["beam_first"] is None:
+                    ev["beam_first"] = (step, bc_[1])
+                ev["beam_depth"] = max(ev["beam_depth"], bc_[0])
             fc, ft = bump_force()
             if not grip_closed and ev["t_lift"] is None:           # approach / re-grasp: any push on the cube is a bump
                 ev["bump_cube"] = max(ev["bump_cube"], fc)
@@ -1154,6 +1185,17 @@ def main():
             g_ = [x for x in tp if sel(x[0])]
             if g_:
                 print(f"  tape keypoint {name}: {len(g_)} releases, TCP-place xy at release median {np.median([x[1] for x in g_]):.1f} mm")
+    if beam_g >= 0:
+        bs = np.array([r[4]["beam_steps"] for r in res]); hit = bs > 0
+        okb = np.array([bool(r[2]) for r in res])
+        links = {}
+        for r in res:
+            if r[4]["beam_first"] is not None:
+                links[r[4]["beam_first"][1]] = links.get(r[4]["beam_first"][1], 0) + 1
+        print(f"  BEAM: arm-beam contact in {100 * hit.mean():.0f}% of episodes ({hit.sum()}/{len(res)}), success among "
+              f"contact-free {100 * okb[~hit].mean() if (~hit).any() else float('nan'):.0f}% / with contact "
+              f"{100 * okb[hit].mean() if hit.any() else float('nan'):.0f}% | first link: "
+              + ", ".join(f"{k} {v}" for k, v in sorted(links.items(), key=lambda kv: -kv[1])))
     bc = np.array([r[4]["bump_cube"] for r in res]); bt = np.array([r[4]["bump_table"] for r in res])
     print(f"  contacts: open gripper / arm pushed the cube > 5 N in {100 * np.mean(bc > 5):.0f}% of episodes, "
           f"> 20 N in {100 * np.mean(bc > 20):.0f}% (median max {np.median(bc):.1f} N); table > 20 N in "

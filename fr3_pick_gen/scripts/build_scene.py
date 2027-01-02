@@ -109,6 +109,12 @@ if REAL:
 # Geometry is given in the CABINET frame: origin = middle of the front face at table height, +x = into the cabinet
 # (the drawer opens along -x), +y lateral; the frame sits at DRAWER['origin'] with yaw DRAWER['yaw'] in the world.
 TASK = os.environ.get("TASK", "pickplace")
+# ------------------------------------------------------------------ BEAM TASK (TASK=beam)
+# pick-and-place + a static overhead beam that the gripper never needs to touch but the arm links do
+# (claude/obstacle_design_2026-12-11.md): box centre / half sizes in the base frame (= world, table top z = 0).
+BEAM = dict(pos=np.array([0.20, 0.0, 0.58]), half=np.array([0.03, 0.60, 0.03]), rgba=[0.55, 0.55, 0.58, 1.0])
+if os.environ.get("BEAM_POS"):                       # e.g. BEAM_POS=0.15,0,0.63 (held-out beams later)
+    BEAM["pos"] = np.array([float(v) for v in os.environ["BEAM_POS"].split(",")])
 DRAWER = dict(
     edge_x=0.0,             # front face (local x)
     board_x1=0.26, board_y=0.20, board_z=0.10, board_t=0.02,     # cabinet: depth, half width, top underside z, top t
@@ -236,6 +242,9 @@ def build_spec() -> mujoco.MjSpec:
 
     if TASK == "drawer":
         _add_drawer(fr3, wb)
+    if TASK == "beam":
+        wb.add_geom(name="beam", type=mujoco.mjtGeom.mjGEOM_BOX, pos=BEAM["pos"].tolist(),
+                    size=BEAM["half"].tolist(), rgba=BEAM["rgba"])
 
     # --- lighting (randomized per-episode by domain_rand.py) ---
     # MuJoCo's default headlight is on unless disabled -- combined with the

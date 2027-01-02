@@ -121,14 +121,61 @@ def rot_err(R_t, R):
     return v / n * ang
 
 
-def ik(m, d, site, qadr, vadr, p_t, R_t, q0, lo, hi, iters=300, ns=0.02):
-    """damped least squares on tcp_site (position + orientation), null-space pull to HOME"""
+_OBST = {}
+
+
+def obstacle_geoms(m):
+    """TASK=beam: the expert keeps the arm away from the beam (privileged: it knows the beam's geometry).
+    Returns (robot collision geoms, obstacle geoms) -- empty when the scene has no beam."""
+    key = id(m)
+    if key not in _OBST:
+        b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "beam")
+        robot_b = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in
+                   [f"fr3_link{i}" for i in range(2, 8)] + ["hand_hand", "hand_left_finger", "hand_right_finger"]}
+        rg = [g for g in range(m.ngeom) if m.geom_bodyid[g] in robot_b and (m.geom_contype[g] | m.geom_conaffinity[g])]
+        _OBST[key] = (rg, [b] if b >= 0 else [])
+    return _OBST[key]
+
+
+def obstacle_push(m, d, qadr, vadr, clear):
+    """joint step that moves every robot geom closer than `clear` to an obstacle away from it
+    (closest points from mj_geomDistance, point Jacobian transpose); zero when all are clear"""
+    rg, og = obstacle_geoms(m)
+    if not og:
+        return np.zeros(len(vadr)), np.inf
+    dq = np.zeros(len(vadr)); dmin = np.inf
+    ft = np.zeros(6); jp = np.zeros((3, m.nv)); jr = np.zeros((3, m.nv))
+    for o in og:
+        for g in rg:
+            dist = mujoco.mj_geomDistance(m, d, g, o, clear, ft)
+            dmin = min(dmin, dist)
+            if dist >= clear:
+                continue
+            p_r, p_o = ft[:3].copy(), ft[3:].copy()           # closest point on the robot geom / on the obstacle
+            n = p_r - p_o; nn = np.linalg.norm(n)
+            if nn < 1e-9:                                      # touching: push away from the obstacle centre
+                n = p_r - d.geom_xpos[o]; nn = np.linalg.norm(n) + 1e-9
+            n = n / nn
+            mujoco.mj_jac(m, d, jp, jr, p_r, m.geom_bodyid[g])
+            dq += jp[:, vadr].T @ (n * (clear - dist))
+    return dq, dmin
+
+
+EXPERT_CLEAR = float(os.environ.get("EXPERT_CLEAR", "0.05"))   # TASK=beam: arm-beam clearance the expert keeps (0 = off)
+
+
+def ik(m, d, site, qadr, vadr, p_t, R_t, q0, lo, hi, iters=300, ns=0.02, clear=None):
+    """damped least squares on tcp_site (position + orientation), null-space pull to HOME
+    (+ TASK=beam: null-space push of the arm away from the beam, the TCP is unaffected)"""
     q = q0.copy(); home = np.asarray(HOME_Q)[:7]
     jp = np.zeros((3, m.nv)); jr = np.zeros((3, m.nv))
+    clear = EXPERT_CLEAR if clear is None else clear
+    has_obst = bool(obstacle_geoms(m)[1]) and clear > 0
     for _ in range(iters):
         d.qpos[qadr] = q; mujoco.mj_kinematics(m, d); mujoco.mj_comPos(m, d)
         e = np.concatenate([p_t - d.site_xpos[site], rot_err(R_t, d.site_xmat[site].reshape(3, 3))])
-        if np.linalg.norm(e[:3]) < 2e-4 and np.linalg.norm(e[3:]) < 2e-3:
+        push, dmin = obstacle_push(m, d, qadr, vadr, clear) if has_obst else (None, np.inf)
+        if np.linalg.norm(e[:3]) < 2e-4 and np.linalg.norm(e[3:]) < 2e-3 and dmin >= clear:
             break
         mujoco.mj_jacSite(m, d, jp, jr, site)
         J = np.vstack([jp[:, vadr], jr[:, vadr]])
@@ -136,6 +183,8 @@ def ik(m, d, site, qadr, vadr, p_t, R_t, q0, lo, hi, iters=300, ns=0.02):
         dq = J.T @ np.linalg.solve(JJt, e)
         N = np.eye(7) - J.T @ np.linalg.solve(JJt, J)
         dq += N @ (ns * (home - q))
+        if push is not None and dmin < clear:
+            dq += N @ (4.0 * push)                             # away from the beam, inside the TCP null space
         q = np.clip(q + np.clip(dq, -0.2, 0.2), lo, hi)
     d.qpos[qadr] = q; mujoco.mj_kinematics(m, d)
     err = np.linalg.norm(p_t - d.site_xpos[site])
@@ -222,6 +271,21 @@ def R_down(yaw):
 
 
 # ------------------------------------------------------------------ episode
+def beam_path(m, d, site, qadr, vadr, lo, hi, traj, q0):
+    """TASK=beam: re-solve every step of a joint trajectory for the SAME TCP pose (from FK of the planned joints),
+    warm-started from the previous solution, with the null-space push away from the beam (ik). The TCP path is
+    unchanged; only the arm's self-motion (the elbow) moves. None if a step cannot keep the TCP or the clearance."""
+    out, q_prev = [], np.asarray(q0, float).copy()
+    for q in traj:
+        d.qpos[qadr] = q; mujoco.mj_kinematics(m, d)
+        p_t, R_t = d.site_xpos[site].copy(), d.site_xmat[site].reshape(3, 3).copy()
+        q_new, err = ik(m, d, site, qadr, vadr, p_t, R_t, q_prev, lo, hi, iters=100)
+        if err > 0.002:
+            return None
+        out.append(q_new); q_prev = q_new
+    return np.array(out)
+
+
 def plan(m, d, site, qadr, vadr, lo, hi, q_start, cube, yaw, place, psi=None):
     """joint-space plan: list of (q_targets (n,7), gripper closed (n,), phase)"""
     # the cube is square, so the fingers may close on either pair of faces (yaw + k*90°):
@@ -308,6 +372,14 @@ def plan(m, d, site, qadr, vadr, lo, hi, q_start, cube, yaw, place, psi=None):
             segs.append((np.repeat(q_t[None], k, 0), np.full(k, grip), 6))
     if psi is not None:
         segs = [(posture_path(tr, lo, hi), g, ph) for tr, g, ph in segs]
+    if obstacle_geoms(m)[1] and EXPERT_CLEAR > 0:               # TASK=beam: keep the whole path clear of the beam
+        out, q_prev = [], q_start.copy()
+        for tr, g, ph in segs:
+            tr2 = beam_path(m, d, site, qadr, vadr, lo, hi, tr, q_prev)
+            if tr2 is None:
+                return None
+            out.append((tr2, g, ph)); q_prev = tr2[-1]
+        segs = out
     return segs
 
 
@@ -386,7 +458,8 @@ def main():
 
     kept, tried, t0, n_frames, episodes_meta = 0, 0, time.time(), 0, []
     fail = {"ik": 0, "grasp": 0, "place": 0}
-    while kept < args.episodes:
+    max_tries = int(os.environ.get("MAX_TRIES", "0"))
+    while kept < args.episodes and (max_tries == 0 or tried < max_tries):
         tried += 1
         if not args.no_domain_rand:
             apply_domain_randomization(m)
@@ -434,6 +507,7 @@ def main():
             d.ctrl[grip_act] = GRIPPER_OPEN
         mujoco.mj_forward(m, d)
         rows, frames, lifted = [], [], False
+        rg_, og_ = obstacle_geoms(m); beam_hit = False
         for q_seq, g_seq, phase in segs:
             for q_t, g in zip(q_seq, g_seq):
                 g_raw = GRIPPER_CLOSED if g > 0.5 else GRIPPER_OPEN
@@ -448,6 +522,19 @@ def main():
                 if grip_act is not None:
                     d.ctrl[grip_act] = g_raw
                 trk.step(d, q_t, SUBSTEPS)
+                if og_ and not beam_hit:
+                    for ci in range(d.ncon):
+                        c_ = d.contact[ci]
+                        if (c_.geom1 in og_ and c_.geom2 in rg_) or (c_.geom2 in og_ and c_.geom1 in rg_):
+                            beam_hit = True
+                            if os.environ.get("BEAM_DEBUG"):
+                                o_ = c_.geom2 if c_.geom1 in og_ else c_.geom1
+                                dp_, dmin_ = obstacle_push(m, d, qadr, vadr, EXPERT_CLEAR or 0.05)
+                                print(f"    beam contact: phase {PHASES[phase]}, step {len(rows)}, robot body "
+                                      f"{mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[o_])}, dist {c_.dist*1000:.1f} mm"
+                                      f" | push norm {np.linalg.norm(dp_):.3f} dmin {dmin_*1000:.1f} mm | cmd-vs-q "
+                                      f"{np.abs(q_t - d.qpos[qadr]).max():.3f} rad")
+                            break
                 if phase == 3 and d.xpos[obj_body][2] > OBJECT_HALF_SIZE + 0.05:
                     lifted = True
                 if renderer is not None:
@@ -456,6 +543,9 @@ def main():
         trk.hold(d, int(0.5 * SIM_HZ))
         obj = d.xpos[obj_body]
         ok_place = np.linalg.norm(obj[:2] - place[:2]) < 0.02 and obj[2] < OBJECT_HALF_SIZE + 0.01
+        if beam_hit:
+            fail["beam"] = fail.get("beam", 0) + 1
+            continue
         if not lifted:
             fail["grasp"] += 1
         elif not ok_place:
